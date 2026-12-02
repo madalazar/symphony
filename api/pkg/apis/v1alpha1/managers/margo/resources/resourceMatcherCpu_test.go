@@ -134,10 +134,10 @@ func TestValidateRequestedCpuCapacity_ComponentAndProfileResolution(t *testing.T
 		assert.Equal(t, float32(3.0), requested)
 	})
 
-	t.Run("sums isolated CPU across multiple components and entries", func(t *testing.T) {
+	t.Run("sums ceiled isolated CPU across multiple components", func(t *testing.T) {
 		comp1 := margoNonStdAPI.DeploymentProfileComponent{
 			Name:              "comp-1",
-			DeviceConstraints: createCPUConstraints(isolatedCPUReq(1.5), sharedCPUReq(2.0), isolatedCPUReq(0.5)),
+			DeviceConstraints: createCPUConstraints(isolatedCPUReq(1.5)), // ceils to 2.0
 		}
 		comp2 := margoNonStdAPI.DeploymentProfileComponent{
 			Name:              "comp-2",
@@ -159,15 +159,15 @@ func TestValidateRequestedCpuCapacity_ComponentAndProfileResolution(t *testing.T
 }
 
 func TestValidateRequestedCpuCapacity_CapacityLimitsAndEpsilon(t *testing.T) {
-	t.Run("capacity exceeded returns requested cores and error", func(t *testing.T) {
+	t.Run("capacity exceeded returns zero and error", func(t *testing.T) {
 		device := createTestDeviceWithCPUs(4.0, 0.0)
 		existingDep := createCPUAllocation("existing-dep", 3.0)
 
-		// Needs 2.0 cores -> 3.0 allocated + 2.0 = 5.0 > 4.0 -> should fail and still return requested 2.0
+		// Needs 2.0 cores -> 3.0 allocated + 2.0 = 5.0 > 4.0 -> should fail and return 0
 		oversizedProfile := createTestProfileWithCPU(t, nil, pointers.Ptr(float32(2.0)))
 		req, err := ValidateRequestedIsoCpuCapacity(device, []DeploymentAllocation{existingDep}, &oversizedProfile)
 		require.Error(t, err)
-		assert.Equal(t, float32(2.0), req)
+		assert.Equal(t, float32(0), req)
 		assert.Contains(t, err.Error(), "insufficient isolated cpu cores")
 	})
 
@@ -181,19 +181,13 @@ func TestValidateRequestedCpuCapacity_CapacityLimitsAndEpsilon(t *testing.T) {
 		assert.Equal(t, float32(1.0), req)
 	})
 
-	t.Run("float32 rounding imprecision fits within epsilon", func(t *testing.T) {
-		// In IEEE-754 float32, 1.0 - (0.3 + 0.3 + 0.3) is 0.099999964, which is slightly less than float32(0.1)
+	t.Run("fractional isolated request ceils to whole core", func(t *testing.T) {
 		device := createTestDeviceWithCPUs(1.0, 0.0)
-		allocations := []DeploymentAllocation{
-			createCPUAllocation("dep-1", 0.3),
-			createCPUAllocation("dep-2", 0.3),
-			createCPUAllocation("dep-3", 0.3),
-		}
 
 		profile := createTestProfileWithCPU(t, nil, pointers.Ptr(float32(0.1)))
-		req, err := ValidateRequestedIsoCpuCapacity(device, allocations, &profile)
+		req, err := ValidateRequestedIsoCpuCapacity(device, nil, &profile)
 		require.NoError(t, err)
-		assert.InDelta(t, 0.1, req, 1e-6)
+		assert.Equal(t, float32(1.0), req)
 	})
 }
 
@@ -230,7 +224,7 @@ func TestValidateRequestedCpuCapacity_InactiveDeploymentsAndEdgeCases(t *testing
 		profile := createTestProfileWithCPU(t, nil, pointers.Ptr(float32(1.0)))
 		req, err := ValidateRequestedIsoCpuCapacity(nil, nil, &profile)
 		require.Error(t, err)
-		assert.Equal(t, float32(1.0), req)
+		assert.Equal(t, float32(0), req)
 		assert.Contains(t, err.Error(), "insufficient isolated cpu cores")
 	})
 

@@ -73,16 +73,6 @@ type DeploymentDatabaseRow struct {
 	// DesiredState represents the target state that the deployment should achieve
 	DesiredState AppDeploymentState
 
-	// total number of isolated CPU cores reserved by this deployment
-	// computed at creation time from DeviceConstraints.CapacityRequirements and stored so the resource matcher can
-	// account for in-use capacity without re-parsing the deployment manifest
-	IsolatedCoresRequested float32 `json:"isolatedCoresRequested"`
-
-	// total L3 exclusive cache in bytes reserved by this deployment
-	// computed at creation time from DeviceConstraints.CapacityRequirements and stored so the resource matcher can
-	// account for already allocated L3 cache capacity
-	ExclusiveL3CacheBytesRequested int64 `json:"exclusiveL3CacheBytesRequested,omitempty"`
-
 	// LastStatusUpdate tracks when this deployment record was last modified
 	LastStatusUpdate time.Time
 }
@@ -541,23 +531,17 @@ func (db *MargoDatabase) GetDeploymentsByDevice(ctx context.Context, deviceId st
 	return deviceDeployments, nil
 }
 
+// isDeploymentActive reports whether a deployment row still holds device capacity.
+// Rows are deleted only after the device confirms REMOVED; until then (including
+// REMOVING and FAILED states), the workload may still occupy isolated cores and L3 cache.
 func isDeploymentActive(row DeploymentDatabaseRow) bool {
-	if row.DesiredState.Status.Status.State != margoStdAPI.DeploymentStatusManifestStatusStateInstalled {
-		return false
-	}
-	if row.DeploymentRequest.Status.State == nil {
-		return false
-	}
-	switch *row.DeploymentRequest.Status.State {
-	case margoNonStdAPI.ApplicationDeploymentStatusStatePENDING,
-		margoNonStdAPI.ApplicationDeploymentStatusStateINSTALLING,
-		margoNonStdAPI.ApplicationDeploymentStatusStateINSTALLED:
+	if row.DeploymentRequest.Status == nil || row.DeploymentRequest.Status.State == nil {
 		return true
-	default:
-		return false
 	}
+	return *row.DeploymentRequest.Status.State != margoNonStdAPI.ApplicationDeploymentStatusStateREMOVED
 }
 
+// GetActiveDeploymentsByDevice returns all deployments on a device that still hold capacity.
 func (db *MargoDatabase) GetActiveDeploymentsByDevice(ctx context.Context, deviceId string) ([]DeploymentDatabaseRow, error) {
 	deviceDeployments, err := db.GetDeploymentsByDevice(ctx, deviceId)
 	if err != nil {

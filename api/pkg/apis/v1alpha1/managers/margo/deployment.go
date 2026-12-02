@@ -159,11 +159,12 @@ func (s *DeploymentManager) getActiveDeploymentAllocationsByDevice(ctx context.C
 
 	allocations := make([]resources.DeploymentAllocation, 0, len(activeDeployments))
 	for _, dep := range activeDeployments {
-		allocations = append(allocations, resources.DeploymentAllocation{
-			DeploymentID:                   stringPtrToString(dep.DeploymentRequest.Id),
-			IsolatedCoresRequested:         dep.IsolatedCoresRequested,
-			ExclusiveL3CacheBytesRequested: dep.ExclusiveL3CacheBytesRequested,
-		})
+		depID := stringPtrToString(dep.DeploymentRequest.Id)
+		alloc, err := resources.ComputeDeploymentAllocation(depID, &dep.DeploymentRequest.Spec.DeploymentProfile)
+		if err != nil {
+			return nil, fmt.Errorf("failed to compute resource allocation for deployment %q: %w", depID, err)
+		}
+		allocations = append(allocations, alloc)
 	}
 	return allocations, nil
 }
@@ -190,9 +191,17 @@ func (s *DeploymentManager) CreateDeployment(ctx context.Context, req margoNonSt
 
 	deviceId := *req.Spec.DeviceRef.Id
 
+	// NOTE (known TOCTOU concurrency limitation):
+	// Even though storeDeployment builds DesiredState first and persists the full row in a single
+	// UpsertDeployment call, that only limits the blast radius (eliminating the half-written row
+	// window and orphan rows on partial failure). It does NOT solve the check-then-act (TOCTOU)
+	// capacity admission race: two concurrent CreateDeployment calls targeting the same device
+	// can still read the same active allocations snapshot, both pass capacity validation, and both
+	// persist, over-committing isolated CPU cores or exclusive L3 cache.
+	// Proper serialization (per-device locking or state-store CAS) must be addressed in a follow-up.
 	deviceRow, err := s.database.GetDevice(ctx, deviceId)
 	if err != nil {
-		return nil, fmt.Errorf("resource matching: device %q not found: %w", deviceId, err)
+		return nil, fmt.Errorf("resource matching: failed to load device %q: %w", deviceId, err)
 	}
 
 	activeAllocations, err := s.getActiveDeploymentAllocationsByDevice(ctx, deviceId)
@@ -200,22 +209,18 @@ func (s *DeploymentManager) CreateDeployment(ctx context.Context, req margoNonSt
 		return nil, fmt.Errorf("resource matching: failed to list active deployments for device %q: %w", deviceId, err)
 	}
 
-	isolatedCoresRequested, err := resources.ValidateRequestedIsoCpuCapacity(
-		deviceRow.Capabilities, activeAllocations, &deployment.Spec.DeploymentProfile)
-	if err != nil {
-		deploymentLogger.WarnfCtx(ctx, "CreateDeployment: cpu resource matching failed for device %s: %v", deviceId, err)
+	if _, err := resources.ValidateRequestedIsoCpuCapacity(
+		deviceRow.Capabilities, activeAllocations, &deployment.Spec.DeploymentProfile); err != nil {
 		return nil, fmt.Errorf("resource matching failed for device %s: %w", deviceId, err)
 	}
 
-	exclusiveCacheBytesRequested, err := resources.ValidateRequestedL3CacheCapacity(
-		deviceRow.Capabilities, activeAllocations, &deployment.Spec.DeploymentProfile)
-	if err != nil {
-		deploymentLogger.WarnfCtx(ctx, "CreateDeployment: cache resource matching failed for device %s: %v", deviceId, err)
-		return nil, err
+	if _, err := resources.ValidateRequestedL3CacheCapacity(
+		deviceRow.Capabilities, activeAllocations, &deployment.Spec.DeploymentProfile); err != nil {
+		return nil, fmt.Errorf("resource matching failed for device %s: %w", deviceId, err)
 	}
 
-	// Store in database (single call)
-	if err := s.storeDeployment(ctx, *deployment, *deployment.Id, *appPkg.Description.Id, appPkg.Description.Metadata.Version, isolatedCoresRequested, exclusiveCacheBytesRequested); err != nil {
+	// Persist deployment request and desired state in a single upsert.
+	if err := s.storeDeployment(ctx, *deployment, *deployment.Id, *appPkg.Description.Id, appPkg.Description.Metadata.Version); err != nil {
 		return nil, fmt.Errorf("failed to store deployment after device matching for device %s: %w", deviceId, err)
 	}
 
@@ -270,15 +275,19 @@ func (s *DeploymentManager) buildInitialDeployment(req margoNonStdAPI.Applicatio
 }
 
 // storeDeployment handles all database storage operations
-func (s *DeploymentManager) storeDeployment(ctx context.Context, deployment margoNonStdAPI.ApplicationDeploymentManifestResp, deploymentId, appId, appVersion string, isolatedCoresRequested float32, exclusiveCacheBytesRequested int64) error {
+func (s *DeploymentManager) storeDeployment(ctx context.Context, deployment margoNonStdAPI.ApplicationDeploymentManifestResp, deploymentId, appId, appVersion string) error {
 	now := time.Now().UTC()
 
-	// Store deployment record
+	desiredState, err := s.buildDesiredState(deployment, appId, appVersion)
+	if err != nil {
+		return fmt.Errorf("failed to build desired state: %w", err)
+	}
+
+	// Store deployment record and desired state atomically in a single upsert.
 	dbRow := DeploymentDatabaseRow{
-		DeploymentRequest:              deployment,
-		IsolatedCoresRequested:         isolatedCoresRequested,
-		ExclusiveL3CacheBytesRequested: exclusiveCacheBytesRequested,
-		LastStatusUpdate:               now,
+		DeploymentRequest: deployment,
+		DesiredState:      desiredState,
+		LastStatusUpdate:  now,
 	}
 
 	if err := s.database.UpsertDeployment(ctx, dbRow, true); err != nil {
@@ -287,8 +296,7 @@ func (s *DeploymentManager) storeDeployment(ctx context.Context, deployment marg
 
 	deploymentLogger.InfofCtx(ctx, "STORED DEPLOYMENT: deploymentId=%s", deploymentId)
 
-	// Store desired state
-	return s.storeDesiredState(ctx, deployment, deploymentId, appId, appVersion)
+	return nil
 }
 
 // Simplified CRUD operations
@@ -363,21 +371,6 @@ func (s *DeploymentManager) ProcessDeploymentEvent(ctx context.Context, deployme
 func (s *DeploymentManager) onAppPkgUpdate(topic string, event v1alpha2.Event) error {
 	deploymentLogger.InfofCtx(context.Background(), "onAppPkgUpdate: Received event on topic '%s'", topic)
 	// TODO: implement app package update handling
-	return nil
-}
-
-// storeDesiredState handles the desired state storage with clean conversion
-func (s *DeploymentManager) storeDesiredState(ctx context.Context, deployment margoNonStdAPI.ApplicationDeploymentManifestResp, deploymentId, appId, appVersion string) error {
-	// Convert to desired state directly without JSON marshaling
-	desiredState, err := s.buildDesiredState(deployment, appId, appVersion)
-	if err != nil {
-		return fmt.Errorf("failed to build desired state: %w", err)
-	}
-
-	if err := s.database.UpsertDeploymentDesiredState(ctx, deploymentId, desiredState, true); err != nil {
-		return fmt.Errorf("failed to store desired state: %w", err)
-	}
-
 	return nil
 }
 

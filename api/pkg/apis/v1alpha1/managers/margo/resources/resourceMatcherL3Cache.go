@@ -1,15 +1,26 @@
 package resources
 
 import (
+	"errors"
 	"fmt"
+	"math"
 	"strings"
 
 	margoNonStdAPI "github.com/margo/sandbox/non-standard/generatedCode/wfm/nbi"
+	constraintsCommon "github.com/margo/sandbox/shared-lib/constraints/common"
+	"github.com/margo/sandbox/shared-lib/constraints/engine/capacity"
 	"github.com/margo/sandbox/shared-lib/quantity"
 	margoStdAPI "github.com/margo/sandbox/standard/generatedCode/wfm/sbi"
 )
 
-// DeploymentAllocation holds the pre-computed resource reservations of an active deployment.
+var (
+	// ErrInvalidCapacity indicates a malformed or invalid capacity requirement or stored value.
+	ErrInvalidCapacity = errors.New("invalid capacity requirement")
+	// ErrInsufficientCapacity indicates the target device does not support or lacks sufficient capacity.
+	ErrInsufficientCapacity = errors.New("insufficient device capacity")
+)
+
+// DeploymentAllocation holds the computed resource reservations of an active deployment.
 type DeploymentAllocation struct {
 	DeploymentID                   string
 	IsolatedCoresRequested         float32
@@ -18,21 +29,83 @@ type DeploymentAllocation struct {
 
 const profileComponentName = "<profile>"
 
-// validates whether a device supports the cache requirements of the deployment
-// (has sufficient l3 cache capacity), returning the total requested exclusive
-// l3 cache in bytes or an error if not
+// ComputeDeploymentAllocation computes both isolated CPU cores and exclusive L3 cache bytes
+// reserved by a deployment profile in a single pass over its components (unmarshaling each
+// component union only once).
+func ComputeDeploymentAllocation(deploymentID string, profile *margoNonStdAPI.DeploymentExecutionProfile) (DeploymentAllocation, error) {
+	alloc := DeploymentAllocation{DeploymentID: deploymentID}
+	if profile == nil {
+		return alloc, nil
+	}
+
+	var compIsolatedCores float32
+	var hasComponentCPU bool
+	var compExclusiveCache int64
+	var hasComponentCache bool
+
+	for _, comp := range profile.Components {
+		depComp, err := comp.AsDeploymentProfileComponent()
+		if err != nil {
+			return DeploymentAllocation{}, fmt.Errorf("%w: failed to parse deployment profile component: %w", ErrInvalidCapacity, err)
+		}
+		if depComp.DeviceConstraints == nil || depComp.DeviceConstraints.CapacityRequirements == nil {
+			continue
+		}
+
+		if cpus := depComp.DeviceConstraints.CapacityRequirements.Cpu; cpus != nil && len(*cpus) > 0 {
+			hasComponentCPU = true
+			_, isoCores, err := normalizeUnitCPURequirements(depComp.Name, *cpus)
+			if err != nil {
+				return DeploymentAllocation{}, err
+			}
+			compIsolatedCores += isoCores
+		}
+
+		reqs, _, exclusiveBytes, err := processL3CacheRequirements(depComp.Name, depComp.DeviceConstraints)
+		if err != nil {
+			return DeploymentAllocation{}, err
+		}
+		if len(reqs) > 0 {
+			hasComponentCache = true
+			compExclusiveCache, err = checkedAddInt64(compExclusiveCache, exclusiveBytes)
+			if err != nil {
+				return DeploymentAllocation{}, fmt.Errorf("%w: total exclusive cache overflows int64", ErrInvalidCapacity)
+			}
+		}
+	}
+
+	if hasComponentCPU {
+		alloc.IsolatedCoresRequested = compIsolatedCores
+	} else if profile.DeviceConstraints != nil && profile.DeviceConstraints.CapacityRequirements != nil && profile.DeviceConstraints.CapacityRequirements.Cpu != nil {
+		_, isoCores, err := normalizeUnitCPURequirements(profileComponentName, *profile.DeviceConstraints.CapacityRequirements.Cpu)
+		if err != nil {
+			return DeploymentAllocation{}, err
+		}
+		alloc.IsolatedCoresRequested = isoCores
+	}
+
+	if hasComponentCache {
+		alloc.ExclusiveL3CacheBytesRequested = compExclusiveCache
+	} else {
+		_, _, exclusiveBytes, err := processL3CacheRequirements(profileComponentName, profile.DeviceConstraints)
+		if err != nil {
+			return DeploymentAllocation{}, err
+		}
+		alloc.ExclusiveL3CacheBytesRequested = exclusiveBytes
+	}
+
+	return alloc, nil
+}
+
+// ValidateRequestedL3CacheCapacity validates whether a device supports and has sufficient
+// L3 cache capacity for the deployment, returning the requested exclusive L3 cache in bytes.
 func ValidateRequestedL3CacheCapacity(
 	deviceCapabilities *margoStdAPI.DeviceCapabilitiesManifest,
 	activeAllocations []DeploymentAllocation,
 	profile *margoNonStdAPI.DeploymentExecutionProfile,
 ) (int64, error) {
-	sharedL3Bytes, exclusiveL3Bytes, err := computeRequestedL3CacheRequirements(profile)
-	if err != nil || (sharedL3Bytes == 0 && exclusiveL3Bytes == 0) {
-		return 0, err
-	}
-
-	totalL3Bytes, err := computeDeviceL3CacheSize(deviceCapabilities, sharedL3Bytes, exclusiveL3Bytes)
-	if err != nil {
+	sbiCacheReqs, _, exclusiveL3Bytes, err := resolveRequestedL3CacheRequirements(profile)
+	if err != nil || len(sbiCacheReqs) == 0 {
 		return 0, err
 	}
 
@@ -41,158 +114,135 @@ func ValidateRequestedL3CacheCapacity(
 		return 0, err
 	}
 
-	availableExclusiveL3Bytes := totalL3Bytes - allocatedExclusiveL3Bytes
-	if exclusiveL3Bytes > availableExclusiveL3Bytes {
-		return 0, fmt.Errorf(
-			"exclusive cache requested %d bytes exceeds available exclusive l3 cache %d bytes (total %d, already allocated %d)",
-			exclusiveL3Bytes,
-			availableExclusiveL3Bytes,
-			totalL3Bytes,
-			allocatedExclusiveL3Bytes,
-		)
+	if deviceCapabilities == nil {
+		return 0, fmt.Errorf("%w: deployment requests cache but device has no l3 cache capability", ErrInsufficientCapacity)
 	}
 
-	availableSharedBytes := availableExclusiveL3Bytes - exclusiveL3Bytes
-	if sharedL3Bytes > availableSharedBytes {
-		return 0, fmt.Errorf(
-			"shared cache requested %d bytes exceeds total available l3 cache %d bytes",
-			sharedL3Bytes,
-			availableSharedBytes,
-		)
+	ok, reason, err := capacity.New(*deviceCapabilities).CheckEligibilityWithUsage(
+		&margoStdAPI.CapacityRequirements{Cache: &sbiCacheReqs},
+		constraintsCommon.AllocatedCapacity{ExclusiveL3CacheBytes: allocatedExclusiveL3Bytes},
+	)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %w", ErrInvalidCapacity, err)
+	}
+	if !ok {
+		return 0, fmt.Errorf("%w: %s", ErrInsufficientCapacity, reason)
 	}
 
 	return exclusiveL3Bytes, nil
 }
 
-// computes the requested l3 cache (sharedBytes, exclusiveBytes) from a deployment profile;
+// resolveRequestedL3CacheRequirements resolves effective L3 cache requirements from a deployment profile.
 // component-level capacity requirements override profile-level requirements:
 // if any component specifies l3 cache requirements, only component requirements
 // are used; otherwise, profile-level requirements are used as a fallback
-func computeRequestedL3CacheRequirements(profile *margoNonStdAPI.DeploymentExecutionProfile) (int64, int64, error) {
+func resolveRequestedL3CacheRequirements(profile *margoNonStdAPI.DeploymentExecutionProfile) ([]margoStdAPI.DeploymentCacheRequirement, int64, int64, error) {
 	if profile == nil {
-		return 0, 0, nil
+		return nil, 0, 0, nil
 	}
 
+	var componentReqs []margoStdAPI.DeploymentCacheRequirement
 	var totalSharedBytes, totalExclusiveBytes int64
 	for _, component := range profile.Components {
 		depComp, err := component.AsDeploymentProfileComponent()
 		if err != nil {
-			return 0, 0, fmt.Errorf("failed to parse deployment profile component: %w", err)
+			return nil, 0, 0, fmt.Errorf("%w: failed to parse deployment profile component: %w", ErrInvalidCapacity, err)
 		}
-		compSharedBytes, compExclusiveBytes, err := processL3CacheRequirements(depComp.Name, depComp.DeviceConstraints)
+		reqs, compSharedBytes, compExclusiveBytes, err := processL3CacheRequirements(depComp.Name, depComp.DeviceConstraints)
 		if err != nil {
-			return 0, 0, err
+			return nil, 0, 0, err
 		}
+		componentReqs = append(componentReqs, reqs...)
 		if compSharedBytes > totalSharedBytes {
 			totalSharedBytes = compSharedBytes
 		}
-		totalExclusiveBytes += compExclusiveBytes
+		totalExclusiveBytes, err = checkedAddInt64(totalExclusiveBytes, compExclusiveBytes)
+		if err != nil {
+			return nil, 0, 0, fmt.Errorf("%w: total exclusive cache overflows int64", ErrInvalidCapacity)
+		}
 	}
 
-	if totalSharedBytes > 0 || totalExclusiveBytes > 0 {
-		return totalSharedBytes, totalExclusiveBytes, nil
+	if len(componentReqs) > 0 {
+		return componentReqs, totalSharedBytes, totalExclusiveBytes, nil
 	}
 
 	return processL3CacheRequirements(profileComponentName, profile.DeviceConstraints)
 }
 
-func processL3CacheRequirements(componentName string, constraints *margoNonStdAPI.DeviceConstraints) (int64, int64, error) {
+func processL3CacheRequirements(componentName string, constraints *margoNonStdAPI.DeviceConstraints) ([]margoStdAPI.DeploymentCacheRequirement, int64, int64, error) {
 	if constraints == nil || constraints.CapacityRequirements == nil || constraints.CapacityRequirements.Cache == nil {
-		return 0, 0, nil
+		return nil, 0, 0, nil
 	}
 
+	var sbiReqs []margoStdAPI.DeploymentCacheRequirement
 	var sharedBytes, exclusiveBytes int64
 	for _, cacheReq := range *constraints.CapacityRequirements.Cache {
 		if strings.TrimSpace(cacheReq.Size) == "" {
-			return 0, 0, fmt.Errorf("missing cache size for component %q", componentName)
+			return nil, 0, 0, fmt.Errorf("%w: missing cache size for component %q", ErrInvalidCapacity, componentName)
 		}
 		if cacheReq.Level != margoNonStdAPI.L3 {
-			return 0, 0, fmt.Errorf("component %q requests unsupported cache level %q (only l3 is supported)",
-				componentName,
-				cacheReq.Level,
+			return nil, 0, 0, fmt.Errorf("%w: component %q requests unsupported cache level %q (only l3 is supported)",
+				ErrInvalidCapacity, componentName, cacheReq.Level,
 			)
 		}
 
 		requiredBytes, err := parseBinarySizeBytes(cacheReq.Size)
 		if err != nil {
-			return 0, 0, fmt.Errorf("invalid cache size for component %q: %w",
-				componentName,
-				err,
+			return nil, 0, 0, fmt.Errorf("%w: invalid cache size for component %q: %w",
+				ErrInvalidCapacity, componentName, err,
 			)
 		}
 
-		switch normalizeCacheAllocation(cacheReq.Allocation) {
+		alloc := normalizeCacheAllocation(cacheReq.Allocation)
+		switch alloc {
 		case margoNonStdAPI.DeploymentCacheRequirementAllocationShared:
 			if requiredBytes > sharedBytes {
 				sharedBytes = requiredBytes
 			}
 		case margoNonStdAPI.DeploymentCacheRequirementAllocationExclusive:
-			exclusiveBytes += requiredBytes
+			exclusiveBytes, err = checkedAddInt64(exclusiveBytes, requiredBytes)
+			if err != nil {
+				return nil, 0, 0, fmt.Errorf("%w: exclusive cache overflows int64 for component %q", ErrInvalidCapacity, componentName)
+			}
 		default:
-			return 0, 0, fmt.Errorf("component %q requests unsupported cache allocation %q (expected shared or exclusive)",
-				componentName,
-				cacheReq.Allocation,
+			return nil, 0, 0, fmt.Errorf("%w: component %q requests unsupported cache allocation %q (expected shared or exclusive)",
+				ErrInvalidCapacity, componentName, cacheReq.Allocation,
 			)
 		}
-	}
-	return sharedBytes, exclusiveBytes, nil
-}
 
-func computeDeviceL3CacheSize(capabilities *margoStdAPI.DeviceCapabilitiesManifest, sharedBytes, exclusiveBytes int64) (int64, error) {
-	if capabilities == nil || capabilities.Properties.Cache == nil {
-		return 0, fmt.Errorf("deployment requests cache but device has no l3 cache capability")
+		size := strings.TrimSpace(cacheReq.Size)
+		sbiReqs = append(sbiReqs, margoStdAPI.DeploymentCacheRequirement{
+			Allocation: margoStdAPI.DeploymentCacheRequirementAllocation(alloc),
+			Level:      margoStdAPI.DeploymentCacheRequirementLevel(cacheReq.Level),
+			Size:       &size,
+		})
 	}
-
-	var totalBytes int64
-	var supportsShared, supportsExclusive bool
-
-	for _, cache := range *capabilities.Properties.Cache {
-		if cache.Level != margoStdAPI.DeviceCapabilitiesManifestPropertiesCacheLevelL3 {
-			continue
-		}
-		bytes, err := parseBinarySizeBytes(cache.Size)
-		if err != nil {
-			return 0, fmt.Errorf("invalid device cache size %q: %w", cache.Size, err)
-		}
-		totalBytes += bytes
-
-		for _, a := range cache.AllocationTypes {
-			if strings.EqualFold(string(a), string(margoNonStdAPI.DeploymentCacheRequirementAllocationShared)) {
-				supportsShared = true
-			}
-			if strings.EqualFold(string(a), string(margoNonStdAPI.DeploymentCacheRequirementAllocationExclusive)) {
-				supportsExclusive = true
-			}
-		}
-	}
-
-	if totalBytes == 0 {
-		return 0, fmt.Errorf("deployment requests cache but device has no l3 cache capability")
-	}
-	if sharedBytes > 0 && !supportsShared {
-		return 0, fmt.Errorf("device does not support %q cache allocation on l3", margoNonStdAPI.DeploymentCacheRequirementAllocationShared)
-	}
-	if exclusiveBytes > 0 && !supportsExclusive {
-		return 0, fmt.Errorf("device does not support %q cache allocation on l3", margoNonStdAPI.DeploymentCacheRequirementAllocationExclusive)
-	}
-
-	return totalBytes, nil
+	return sbiReqs, sharedBytes, exclusiveBytes, nil
 }
 
 func computeAllocatedExclusiveL3Bytes(allocations []DeploymentAllocation) (int64, error) {
 	var total int64
 	for _, alloc := range allocations {
 		if alloc.ExclusiveL3CacheBytesRequested < 0 {
-			return 0, fmt.Errorf("invalid stored exclusive l3 cache bytes %d for deployment %q",
-				alloc.ExclusiveL3CacheBytesRequested,
-				alloc.DeploymentID,
+			return 0, fmt.Errorf("%w: invalid stored exclusive l3 cache bytes %d for deployment %q",
+				ErrInvalidCapacity, alloc.ExclusiveL3CacheBytesRequested, alloc.DeploymentID,
 			)
 		}
-
-		total += alloc.ExclusiveL3CacheBytesRequested
+		var err error
+		total, err = checkedAddInt64(total, alloc.ExclusiveL3CacheBytesRequested)
+		if err != nil {
+			return 0, fmt.Errorf("%w: allocated exclusive l3 cache overflows int64", ErrInvalidCapacity)
+		}
 	}
 
 	return total, nil
+}
+
+func checkedAddInt64(a, b int64) (int64, error) {
+	if b > 0 && a > math.MaxInt64-b {
+		return 0, fmt.Errorf("int64 overflow")
+	}
+	return a + b, nil
 }
 
 func normalizeCacheAllocation(allocation margoNonStdAPI.DeploymentCacheRequirementAllocation) margoNonStdAPI.DeploymentCacheRequirementAllocation {
