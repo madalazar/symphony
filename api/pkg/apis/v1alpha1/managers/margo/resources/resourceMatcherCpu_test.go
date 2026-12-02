@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	margoNonStdAPI "github.com/margo/sandbox/non-standard/generatedCode/wfm/nbi"
+	constraintsCommon "github.com/margo/sandbox/shared-lib/constraints/common"
 	"github.com/margo/sandbox/shared-lib/pointers"
 	margoStdAPI "github.com/margo/sandbox/standard/generatedCode/wfm/sbi"
 	"github.com/stretchr/testify/assert"
@@ -84,11 +85,20 @@ func createTestProfileWithCPU(t *testing.T, profileCores *float32, compCores *fl
 	return profile
 }
 
-func createCPUAllocation(id string, isolatedCores float32) DeploymentAllocation {
-	return DeploymentAllocation{
-		DeploymentID:           id,
-		IsolatedCoresRequested: isolatedCores,
+func checkCPUCapacity(
+	device *margoStdAPI.DeviceCapabilitiesManifest,
+	reserved constraintsCommon.AllocatedCapacity,
+	profile *margoNonStdAPI.DeploymentExecutionProfile,
+) (float32, error) {
+	matcher := NewResourceMatcher()
+	req, err := matcher.ParseRequest(profile)
+	if err != nil {
+		return 0, err
 	}
+	if err := matcher.CheckCapacity(device, req, reserved); err != nil {
+		return 0, err
+	}
+	return req.Reserved.IsolatedCPUCores, nil
 }
 
 func TestValidateRequestedCpuCapacity_ComponentAndProfileResolution(t *testing.T) {
@@ -98,7 +108,7 @@ func TestValidateRequestedCpuCapacity_ComponentAndProfileResolution(t *testing.T
 		// Profile requests 8.0 cores (exceeds device's 4.0 isolated), but component requests 2.0 (fits)
 		profile := createTestProfileWithCPU(t, pointers.Ptr(float32(8.0)), pointers.Ptr(float32(2.0)))
 
-		requested, err := ValidateRequestedIsoCpuCapacity(device, nil, &profile)
+		requested, err := checkCPUCapacity(device, constraintsCommon.AllocatedCapacity{}, &profile)
 		require.NoError(t, err)
 		assert.Equal(t, float32(2.0), requested)
 	})
@@ -117,21 +127,21 @@ func TestValidateRequestedCpuCapacity_ComponentAndProfileResolution(t *testing.T
 		require.NoError(t, item.FromDeploymentProfileComponent(comp))
 		profile.Components = []margoNonStdAPI.DeploymentExecutionProfile_Components_Item{item}
 
-		requested, err := ValidateRequestedIsoCpuCapacity(device, nil, &profile)
+		requested, err := checkCPUCapacity(device, constraintsCommon.AllocatedCapacity{}, &profile)
 		require.NoError(t, err)
 		assert.Equal(t, float32(0), requested)
 	})
 
-	t.Run("falls back to profile CPU when components specify no CPU requirements", func(t *testing.T) {
+	t.Run("ignores profile CPU when components specify no CPU requirements", func(t *testing.T) {
 		profile := createTestProfileWithCPU(t, pointers.Ptr(float32(3.0)), nil)
 		compWithoutCPU := margoNonStdAPI.DeploymentProfileComponent{Name: "comp-no-cpu"}
 		var item margoNonStdAPI.DeploymentExecutionProfile_Components_Item
 		require.NoError(t, item.FromDeploymentProfileComponent(compWithoutCPU))
 		profile.Components = []margoNonStdAPI.DeploymentExecutionProfile_Components_Item{item}
 
-		requested, err := ValidateRequestedIsoCpuCapacity(device, nil, &profile)
+		requested, err := checkCPUCapacity(device, constraintsCommon.AllocatedCapacity{}, &profile)
 		require.NoError(t, err)
-		assert.Equal(t, float32(3.0), requested)
+		assert.Equal(t, float32(0), requested)
 	})
 
 	t.Run("sums ceiled isolated CPU across multiple components", func(t *testing.T) {
@@ -152,7 +162,7 @@ func TestValidateRequestedCpuCapacity_ComponentAndProfileResolution(t *testing.T
 			Components: []margoNonStdAPI.DeploymentExecutionProfile_Components_Item{item1, item2},
 		}
 
-		requested, err := ValidateRequestedIsoCpuCapacity(device, nil, &profile)
+		requested, err := checkCPUCapacity(device, constraintsCommon.AllocatedCapacity{}, &profile)
 		require.NoError(t, err)
 		assert.Equal(t, float32(4.0), requested)
 	})
@@ -161,11 +171,11 @@ func TestValidateRequestedCpuCapacity_ComponentAndProfileResolution(t *testing.T
 func TestValidateRequestedCpuCapacity_CapacityLimitsAndEpsilon(t *testing.T) {
 	t.Run("capacity exceeded returns zero and error", func(t *testing.T) {
 		device := createTestDeviceWithCPUs(4.0, 0.0)
-		existingDep := createCPUAllocation("existing-dep", 3.0)
+		reserved := constraintsCommon.AllocatedCapacity{IsolatedCPUCores: 3.0}
 
 		// Needs 2.0 cores -> 3.0 allocated + 2.0 = 5.0 > 4.0 -> should fail and return 0
 		oversizedProfile := createTestProfileWithCPU(t, nil, pointers.Ptr(float32(2.0)))
-		req, err := ValidateRequestedIsoCpuCapacity(device, []DeploymentAllocation{existingDep}, &oversizedProfile)
+		req, err := checkCPUCapacity(device, reserved, &oversizedProfile)
 		require.Error(t, err)
 		assert.Equal(t, float32(0), req)
 		assert.Contains(t, err.Error(), "insufficient isolated cpu cores")
@@ -173,10 +183,10 @@ func TestValidateRequestedCpuCapacity_CapacityLimitsAndEpsilon(t *testing.T) {
 
 	t.Run("exact remaining capacity fits", func(t *testing.T) {
 		device := createTestDeviceWithCPUs(4.0, 0.0)
-		existingDep := createCPUAllocation("existing-dep", 3.0)
+		reserved := constraintsCommon.AllocatedCapacity{IsolatedCPUCores: 3.0}
 
 		fittingProfile := createTestProfileWithCPU(t, nil, pointers.Ptr(float32(1.0)))
-		req, err := ValidateRequestedIsoCpuCapacity(device, []DeploymentAllocation{existingDep}, &fittingProfile)
+		req, err := checkCPUCapacity(device, reserved, &fittingProfile)
 		require.NoError(t, err)
 		assert.Equal(t, float32(1.0), req)
 	})
@@ -185,7 +195,7 @@ func TestValidateRequestedCpuCapacity_CapacityLimitsAndEpsilon(t *testing.T) {
 		device := createTestDeviceWithCPUs(1.0, 0.0)
 
 		profile := createTestProfileWithCPU(t, nil, pointers.Ptr(float32(0.1)))
-		req, err := ValidateRequestedIsoCpuCapacity(device, nil, &profile)
+		req, err := checkCPUCapacity(device, constraintsCommon.AllocatedCapacity{}, &profile)
 		require.NoError(t, err)
 		assert.Equal(t, float32(1.0), req)
 	})
@@ -196,36 +206,36 @@ func TestValidateRequestedCpuCapacity_InactiveDeploymentsAndEdgeCases(t *testing
 		device := createTestDeviceWithCPUs(4.0, 0.0)
 		// Inactive records are filtered by the database caller before passing allocations here.
 		profile := createTestProfileWithCPU(t, nil, pointers.Ptr(float32(4.0)))
-		req, err := ValidateRequestedIsoCpuCapacity(device, nil, &profile)
+		req, err := checkCPUCapacity(device, constraintsCommon.AllocatedCapacity{}, &profile)
 		require.NoError(t, err)
 		assert.Equal(t, float32(4.0), req)
 
-		activeAllocation := createCPUAllocation("active-dep", 4.0)
-		_, err = ValidateRequestedIsoCpuCapacity(device, []DeploymentAllocation{activeAllocation}, &profile)
+		reserved := constraintsCommon.AllocatedCapacity{IsolatedCPUCores: 4.0}
+		_, err = checkCPUCapacity(device, reserved, &profile)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "insufficient isolated cpu cores")
 	})
 
 	t.Run("zero requested isolated cores succeeds even if device is nil or over-committed", func(t *testing.T) {
-		overcommittedDep := createCPUAllocation("overcommitted-dep", 8.0)
+		overcommitted := constraintsCommon.AllocatedCapacity{IsolatedCPUCores: 8.0}
 		device := createTestDeviceWithCPUs(4.0, 0.0)
 		emptyProfile := createTestProfileWithCPU(t, nil, nil)
 
-		req, err := ValidateRequestedIsoCpuCapacity(device, []DeploymentAllocation{overcommittedDep}, &emptyProfile)
+		req, err := checkCPUCapacity(device, overcommitted, &emptyProfile)
 		require.NoError(t, err)
 		assert.Equal(t, float32(0), req)
 
-		req, err = ValidateRequestedIsoCpuCapacity(nil, nil, nil)
+		req, err = checkCPUCapacity(nil, constraintsCommon.AllocatedCapacity{}, nil)
 		require.NoError(t, err)
 		assert.Equal(t, float32(0), req)
 	})
 
 	t.Run("nil device fails cleanly when isolated cores are requested", func(t *testing.T) {
 		profile := createTestProfileWithCPU(t, nil, pointers.Ptr(float32(1.0)))
-		req, err := ValidateRequestedIsoCpuCapacity(nil, nil, &profile)
+		req, err := checkCPUCapacity(nil, constraintsCommon.AllocatedCapacity{}, &profile)
 		require.Error(t, err)
 		assert.Equal(t, float32(0), req)
-		assert.Contains(t, err.Error(), "insufficient isolated cpu cores")
+		assert.ErrorIs(t, err, ErrInsufficientCapacity)
 	})
 
 	t.Run("rejects negative, NaN, and Inf core counts", func(t *testing.T) {
@@ -233,22 +243,27 @@ func TestValidateRequestedCpuCapacity_InactiveDeploymentsAndEdgeCases(t *testing
 
 		// Component-level negative core count
 		negativeCompProfile := createTestProfileWithCPU(t, nil, pointers.Ptr(float32(-1.0)))
-		_, err := ValidateRequestedIsoCpuCapacity(device, nil, &negativeCompProfile)
+		_, err := checkCPUCapacity(device, constraintsCommon.AllocatedCapacity{}, &negativeCompProfile)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "core count must not be negative")
 
-		// Profile-level negative, NaN, and Inf core counts
+		// NaN and Inf core counts (cannot be JSON-marshaled into DeploymentExecutionProfile_Components_Item)
 		for _, invalidCores := range []float32{-1.0, float32(math.NaN()), float32(math.Inf(1))} {
-			profile := createTestProfileWithCPU(t, pointers.Ptr(invalidCores), nil)
-			_, err := ValidateRequestedIsoCpuCapacity(device, nil, &profile)
+			var req Request
+			err := (cpuParser{}).parseResource([]margoNonStdAPI.DeploymentProfileComponent{{
+				Name:              "comp-invalid",
+				DeviceConstraints: createCPUConstraints(isolatedCPUReq(invalidCores)),
+			}}, &req)
 			require.Error(t, err)
+			assert.ErrorIs(t, err, ErrInvalidCapacity)
 		}
 
-		// Negative stored deployment cores
-		badDep := createCPUAllocation("bad-dep", -2.0)
+		// Negative reserved isolated cores
+		badReserved := constraintsCommon.AllocatedCapacity{IsolatedCPUCores: -2.0}
 		validProfile := createTestProfileWithCPU(t, nil, pointers.Ptr(float32(1.0)))
-		_, err = ValidateRequestedIsoCpuCapacity(device, []DeploymentAllocation{badDep}, &validProfile)
+		_, err = checkCPUCapacity(device, badReserved, &validProfile)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "invalid stored isolatedCoresRequested")
+		assert.ErrorIs(t, err, ErrInvalidCapacity)
+		assert.Contains(t, err.Error(), "invalid allocated isolated cpu cores")
 	})
 }

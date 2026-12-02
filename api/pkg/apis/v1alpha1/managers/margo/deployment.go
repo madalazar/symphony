@@ -15,6 +15,7 @@ import (
 	"github.com/eclipse-symphony/symphony/coa/pkg/logger"
 	margoNonStdAPI "github.com/margo/sandbox/non-standard/generatedCode/wfm/nbi"
 	margoUtils "github.com/margo/sandbox/non-standard/pkg/utils"
+	constraintsCommon "github.com/margo/sandbox/shared-lib/constraints/common"
 	"github.com/margo/sandbox/standard/generatedCode/wfm/sbi"
 )
 
@@ -24,12 +25,13 @@ var (
 
 type DeploymentManager struct {
 	managers.Manager
-	needValidate   bool
-	margoValidator validation.MargoValidator
-	database       *MargoDatabase
-	stateMachine   *DeploymentStateMachine
-	tranformer     *MargoTransformer
-	bundleManager  *DeploymentBundleManager
+	needValidate    bool
+	margoValidator  validation.MargoValidator
+	database        *MargoDatabase
+	stateMachine    *DeploymentStateMachine
+	tranformer      *MargoTransformer
+	bundleManager   *DeploymentBundleManager
+	resourceMatcher *resources.ResourceMatcher
 }
 
 func (s *DeploymentManager) Init(context *contexts.VendorContext, config managers.ManagerConfig, providers map[string]providers.IProvider) error {
@@ -46,6 +48,7 @@ func (s *DeploymentManager) Init(context *contexts.VendorContext, config manager
 	s.database = NewMargoDatabase(s.Context, deploymentManagerPublisherGroup, stateprovider)
 	s.stateMachine = NewDeploymentStateMachine(s.database, deploymentLogger)
 	s.tranformer = NewMargoTransformer()
+	s.resourceMatcher = resources.NewResourceMatcher()
 
 	// ADDED: Initialize bundle manager properly
 	s.bundleManager = &DeploymentBundleManager{
@@ -151,22 +154,23 @@ func (s *DeploymentManager) deleteObjectFromCache(topic string, event v1alpha2.E
 	return nil
 }
 
-func (s *DeploymentManager) getActiveDeploymentAllocationsByDevice(ctx context.Context, deviceId string) ([]resources.DeploymentAllocation, error) {
+func (s *DeploymentManager) getReservedCapacityOfDevice(ctx context.Context, deviceId string) (constraintsCommon.AllocatedCapacity, error) {
 	activeDeployments, err := s.database.GetActiveDeploymentsByDevice(ctx, deviceId)
 	if err != nil {
-		return nil, err
+		return constraintsCommon.AllocatedCapacity{}, err
 	}
 
-	allocations := make([]resources.DeploymentAllocation, 0, len(activeDeployments))
+	var total constraintsCommon.AllocatedCapacity
 	for _, dep := range activeDeployments {
 		depID := stringPtrToString(dep.DeploymentRequest.Id)
-		alloc, err := resources.ComputeDeploymentAllocation(depID, &dep.DeploymentRequest.Spec.DeploymentProfile)
+		req, err := s.resourceMatcher.ParseRequest(&dep.DeploymentRequest.Spec.DeploymentProfile)
 		if err != nil {
-			return nil, fmt.Errorf("failed to compute resource allocation for deployment %q: %w", depID, err)
+			return constraintsCommon.AllocatedCapacity{}, fmt.Errorf("failed to compute resource allocation for deployment %q: %w", depID, err)
 		}
-		allocations = append(allocations, alloc)
+		total.IsolatedCPUCores += req.Reserved.IsolatedCPUCores
+		total.ExclusiveL3CacheBytes += req.Reserved.ExclusiveL3CacheBytes
 	}
-	return allocations, nil
+	return total, nil
 }
 
 // CreateDeployment handles the deployment of an application deployment.
@@ -204,19 +208,20 @@ func (s *DeploymentManager) CreateDeployment(ctx context.Context, req margoNonSt
 		return nil, fmt.Errorf("resource matching: failed to load device %q: %w", deviceId, err)
 	}
 
-	activeAllocations, err := s.getActiveDeploymentAllocationsByDevice(ctx, deviceId)
+	requestedCapacity, err := s.resourceMatcher.ParseRequest(&deployment.Spec.DeploymentProfile)
 	if err != nil {
-		return nil, fmt.Errorf("resource matching: failed to list active deployments for device %q: %w", deviceId, err)
-	}
-
-	if _, err := resources.ValidateRequestedIsoCpuCapacity(
-		deviceRow.Capabilities, activeAllocations, &deployment.Spec.DeploymentProfile); err != nil {
 		return nil, fmt.Errorf("resource matching failed for device %s: %w", deviceId, err)
 	}
 
-	if _, err := resources.ValidateRequestedL3CacheCapacity(
-		deviceRow.Capabilities, activeAllocations, &deployment.Spec.DeploymentProfile); err != nil {
-		return nil, fmt.Errorf("resource matching failed for device %s: %w", deviceId, err)
+	if !requestedCapacity.AreRequirementsEmpty() {
+		reservedCapacity, err := s.getReservedCapacityOfDevice(ctx, deviceId)
+		if err != nil {
+			return nil, fmt.Errorf("resource matching: failed to list active deployments for device %q: %w", deviceId, err)
+		}
+
+		if err := s.resourceMatcher.CheckCapacity(deviceRow.Capabilities, requestedCapacity, reservedCapacity); err != nil {
+			return nil, fmt.Errorf("resource matching failed for device %s: %w", deviceId, err)
+		}
 	}
 
 	// Persist deployment request and desired state in a single upsert.

@@ -5,153 +5,68 @@ import (
 	"math"
 
 	margoNonStdAPI "github.com/margo/sandbox/non-standard/generatedCode/wfm/nbi"
-	constraintsCommon "github.com/margo/sandbox/shared-lib/constraints/common"
-	"github.com/margo/sandbox/shared-lib/constraints/engine/capacity"
 	margoStdAPI "github.com/margo/sandbox/standard/generatedCode/wfm/sbi"
 )
 
-// ValidateRequestedIsoCpuCapacity determines whether a device has enough remaining CPU
-// capacity for a deployment, accounting for active isolated core allocations.
-// Fractional isolated core requests are rounded up per component (ceil) and per-component
-// shape rules (at most one isolated entry, no mixing shared and isolated) are enforced to
-// match the device agent. Returns the reserved isolated core count or an error.
-func ValidateRequestedIsoCpuCapacity(
-	device *margoStdAPI.DeviceCapabilitiesManifest,
-	activeAllocations []DeploymentAllocation,
-	profile *margoNonStdAPI.DeploymentExecutionProfile,
-) (float32, error) {
-	sbiReqs, requestedIsoCores, err := resolveRequestedCPURequirements(profile)
-	if err != nil || requestedIsoCores == 0 {
-		return 0, err
-	}
+type cpuParser struct{}
 
-	currentlyAllocatedIsoCores, err := countAllocatedIsolatedCores(activeAllocations)
-	if err != nil {
-		return 0, err
-	}
+var _ resourceParser = cpuParser{}
 
-	if device == nil {
-		return 0, fmt.Errorf("%w: insufficient isolated cpu cores: device capabilities are missing", ErrInsufficientCapacity)
+func cpuRequirements(constraints *margoNonStdAPI.DeviceConstraints) []margoNonStdAPI.DeploymentCpuRequirement {
+	if constraints == nil || constraints.CapacityRequirements == nil || constraints.CapacityRequirements.Cpu == nil {
+		return nil
 	}
-
-	ok, reason, err := capacity.New(*device).CheckEligibilityWithUsage(
-		&margoStdAPI.CapacityRequirements{Cpu: &sbiReqs},
-		constraintsCommon.AllocatedCapacity{IsolatedCPUCores: currentlyAllocatedIsoCores},
-	)
-	if err != nil {
-		return 0, fmt.Errorf("%w: %w", ErrInvalidCapacity, err)
-	}
-	if !ok {
-		return 0, fmt.Errorf("%w: %s", ErrInsufficientCapacity, reason)
-	}
-
-	return requestedIsoCores, nil
+	return *constraints.CapacityRequirements.Cpu
 }
 
-// sums the isolated cores reserved by active deployments
-func countAllocatedIsolatedCores(allocations []DeploymentAllocation) (float32, error) {
-	var total float32
-	for _, allocation := range allocations {
-		if err := validateCoreCount(allocation.IsolatedCoresRequested); err != nil {
-			return 0, fmt.Errorf("%w: invalid stored isolatedCoresRequested %v for deployment %q: %w",
-				ErrInvalidCapacity, allocation.IsolatedCoresRequested, allocation.DeploymentID, err,
-			)
-		}
-		total += allocation.IsolatedCoresRequested
-	}
-
-	return total, nil
-}
-
-// resolveRequestedCPURequirements resolves effective CPU requirements from a deployment profile.
-// component-level cpu capacity requirements override profile-level cpu requirements:
-// if any component specifies cpu requirements, only component cpu requirements are counted;
-// otherwise, profile-level cpu requirements are used.
-func resolveRequestedCPURequirements(profile *margoNonStdAPI.DeploymentExecutionProfile) ([]margoStdAPI.DeploymentCpuRequirement, float32, error) {
-	if profile == nil {
-		return nil, 0, nil
-	}
-
-	var componentReqs []margoStdAPI.DeploymentCpuRequirement
-	var componentTotal float32
-	hasComponentCpu := false
-
-	for _, comp := range profile.Components {
-		depComp, err := comp.AsDeploymentProfileComponent()
-		if err != nil {
-			return nil, 0, fmt.Errorf("%w: failed to parse deployment profile component: %w", ErrInvalidCapacity, err)
-		}
-		if depComp.DeviceConstraints == nil || depComp.DeviceConstraints.CapacityRequirements == nil || depComp.DeviceConstraints.CapacityRequirements.Cpu == nil {
-			continue
-		}
-
-		cpus := *depComp.DeviceConstraints.CapacityRequirements.Cpu
-		if len(cpus) == 0 {
-			continue
-		}
-		hasComponentCpu = true
-
-		reqs, isoCores, err := normalizeUnitCPURequirements(depComp.Name, cpus)
-		if err != nil {
-			return nil, 0, err
-		}
-		componentReqs = append(componentReqs, reqs...)
-		componentTotal += isoCores
-	}
-
-	if hasComponentCpu {
-		return componentReqs, componentTotal, nil
-	}
-
-	if profile.DeviceConstraints == nil || profile.DeviceConstraints.CapacityRequirements == nil || profile.DeviceConstraints.CapacityRequirements.Cpu == nil {
-		return nil, 0, nil
-	}
-
-	return normalizeUnitCPURequirements(profileComponentName, *profile.DeviceConstraints.CapacityRequirements.Cpu)
-}
-
-// normalizeUnitCPURequirements enforces device-agent CPU shape and rounding rules for a single unit
-// (component or profile fallback): at most one isolated entry, no mixing shared and isolated, and
-// fractional isolated core requests rounded up to whole cores via ceil.
-func normalizeUnitCPURequirements(unitName string, cpus []margoNonStdAPI.DeploymentCpuRequirement) ([]margoStdAPI.DeploymentCpuRequirement, float32, error) {
-	var sbiReqs []margoStdAPI.DeploymentCpuRequirement
+// parseResource validates and normalizes component-level CPU requirements:
+// at most one isolated entry per component, no mixing shared and isolated in the same component,
+// and fractional isolated core requests rounded up to whole cores via ceil.
+func (cpuParser) parseResource(components []margoNonStdAPI.DeploymentProfileComponent, req *Request) error {
+	var reqs []margoStdAPI.DeploymentCpuRequirement
 	var isolatedCores float32
-	var isolatedCount, sharedCount int
 
-	for _, cpu := range cpus {
-		if err := validateCoreCount(cpu.Cores); err != nil {
-			return nil, 0, fmt.Errorf("%w: invalid cpu requirement for %q: %w", ErrInvalidCapacity, unitName, err)
-		}
-		if cpu.Type == nil {
-			return nil, 0, fmt.Errorf("%w: missing cpu type for %q", ErrInvalidCapacity, unitName)
-		}
-
-		normalizedCores := cpu.Cores
-		switch *cpu.Type {
-		case margoNonStdAPI.DeploymentCpuRequirementTypeIsolated:
-			if cpu.Cores == 0 {
-				return nil, 0, fmt.Errorf("%w: isolated cpu core count must be > 0 for %q", ErrInvalidCapacity, unitName)
+	for _, comp := range components {
+		var isolatedCount, sharedCount int
+		for _, cpu := range cpuRequirements(comp.DeviceConstraints) {
+			if err := validateCoreCount(cpu.Cores); err != nil {
+				return fmt.Errorf("%w: invalid cpu requirement for component %q: %w", ErrInvalidCapacity, comp.Name, err)
 			}
-			normalizedCores = float32(math.Ceil(float64(cpu.Cores)))
-			isolatedCount++
-			isolatedCores += normalizedCores
-		case margoNonStdAPI.DeploymentCpuRequirementTypeShared:
-			sharedCount++
-		default:
-			return nil, 0, fmt.Errorf("%w: unsupported cpu type %q for %q", ErrInvalidCapacity, *cpu.Type, unitName)
+			if cpu.Type == nil {
+				return fmt.Errorf("%w: missing cpu type for component %q", ErrInvalidCapacity, comp.Name)
+			}
+
+			normalizedCores := cpu.Cores
+			switch *cpu.Type {
+			case margoNonStdAPI.DeploymentCpuRequirementTypeIsolated:
+				if cpu.Cores == 0 {
+					return fmt.Errorf("%w: isolated cpu core count must be > 0 for component %q", ErrInvalidCapacity, comp.Name)
+				}
+				normalizedCores = float32(math.Ceil(float64(cpu.Cores)))
+				isolatedCount++
+				isolatedCores += normalizedCores
+			case margoNonStdAPI.DeploymentCpuRequirementTypeShared:
+				sharedCount++
+			default:
+				return fmt.Errorf("%w: unsupported cpu type %q for component %q", ErrInvalidCapacity, *cpu.Type, comp.Name)
+			}
+
+			reqs = append(reqs, toSBICPURequirement(cpu, normalizedCores))
 		}
 
-		sbiReqs = append(sbiReqs, toSBICPURequirement(cpu, normalizedCores))
+		if isolatedCount > 1 {
+			return fmt.Errorf("%w: component %q declares %d isolated cpu requirements; only one is supported", ErrInvalidCapacity, comp.Name, isolatedCount)
+		}
+		if isolatedCount > 0 && sharedCount > 0 {
+			return fmt.Errorf("%w: component %q mixes shared and isolated cpu requirements; this combination is not supported", ErrInvalidCapacity, comp.Name)
+		}
 	}
 
-	if isolatedCount > 1 {
-		return nil, 0, fmt.Errorf("%w: %q declares %d isolated cpu requirements; only one is supported", ErrInvalidCapacity, unitName, isolatedCount)
+	if len(reqs) > 0 {
+		req.Requirements.Cpu = &reqs
+		req.Reserved.IsolatedCPUCores = isolatedCores
 	}
-	if isolatedCount > 0 && sharedCount > 0 {
-		return nil, 0, fmt.Errorf("%w: %q mixes shared and isolated cpu requirements; this combination is not supported", ErrInvalidCapacity, unitName)
-	}
-
-	return sbiReqs, isolatedCores, nil
+	return nil
 }
 
 func toSBICPURequirement(src margoNonStdAPI.DeploymentCpuRequirement, cores float32) margoStdAPI.DeploymentCpuRequirement {

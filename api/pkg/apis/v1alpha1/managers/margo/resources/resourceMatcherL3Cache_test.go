@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	margoNonStdAPI "github.com/margo/sandbox/non-standard/generatedCode/wfm/nbi"
+	constraintsCommon "github.com/margo/sandbox/shared-lib/constraints/common"
 	margoStdAPI "github.com/margo/sandbox/standard/generatedCode/wfm/sbi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -79,6 +80,22 @@ func createTestDeploymentWithCache(profileCache *string, compCache *string, allo
 	return dep
 }
 
+func checkL3CacheCapacity(
+	device *margoStdAPI.DeviceCapabilitiesManifest,
+	reserved constraintsCommon.AllocatedCapacity,
+	profile *margoNonStdAPI.DeploymentExecutionProfile,
+) (int64, error) {
+	matcher := NewResourceMatcher()
+	req, err := matcher.ParseRequest(profile)
+	if err != nil {
+		return 0, err
+	}
+	if err := matcher.CheckCapacity(device, req, reserved); err != nil {
+		return 0, err
+	}
+	return req.Reserved.ExclusiveL3CacheBytes, nil
+}
+
 func TestHasDeviceCacheCapacityAndSupport_ComponentOverridesProfile(t *testing.T) {
 	device := createTestDeviceWithCache("16Mi", []margoStdAPI.DeviceCapabilitiesManifestPropertiesCacheAllocationTypes{
 		margoStdAPI.DeviceCapabilitiesManifestPropertiesCacheAllocationTypesExclusive,
@@ -88,7 +105,7 @@ func TestHasDeviceCacheCapacityAndSupport_ComponentOverridesProfile(t *testing.T
 	// Profile requests 32Mi (which exceeds device 16Mi), but Component overrides with 8Mi (which fits)
 	dep := createTestDeploymentWithCache(strPtr("32Mi"), strPtr("8Mi"), margoNonStdAPI.DeploymentCacheRequirementAllocationExclusive)
 
-	exclusiveBytes, err := ValidateRequestedL3CacheCapacity(device, nil, &dep.Spec.DeploymentProfile)
+	exclusiveBytes, err := checkL3CacheCapacity(device, constraintsCommon.AllocatedCapacity{}, &dep.Spec.DeploymentProfile)
 	require.NoError(t, err)
 	assert.Equal(t, int64(8*1024*1024), exclusiveBytes)
 }
@@ -102,7 +119,7 @@ func TestHasDeviceCacheCapacityAndSupport_UnsupportedAllocationType(t *testing.T
 	// Deployment requests exclusive cache
 	dep := createTestDeploymentWithCache(nil, strPtr("8Mi"), margoNonStdAPI.DeploymentCacheRequirementAllocationExclusive)
 
-	_, err := ValidateRequestedL3CacheCapacity(device, nil, &dep.Spec.DeploymentProfile)
+	_, err := checkL3CacheCapacity(device, constraintsCommon.AllocatedCapacity{}, &dep.Spec.DeploymentProfile)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "device does not support \"exclusive\" cache allocation on l3")
 }
@@ -113,20 +130,19 @@ func TestHasDeviceCacheCapacityAndSupport_CapacityLimits(t *testing.T) {
 	})
 
 	// Existing active deployment already claims 10Mi exclusive
-	existingAlloc := DeploymentAllocation{
-		DeploymentID:                   "existing-dep-1",
-		ExclusiveL3CacheBytesRequested: 10 * 1024 * 1024,
+	reserved := constraintsCommon.AllocatedCapacity{
+		ExclusiveL3CacheBytes: 10 * 1024 * 1024,
 	}
 
 	// New deployment asks for 8Mi -> Total would be 18Mi > 16Mi
 	newDep := createTestDeploymentWithCache(nil, strPtr("8Mi"), margoNonStdAPI.DeploymentCacheRequirementAllocationExclusive)
-	_, err := ValidateRequestedL3CacheCapacity(device, []DeploymentAllocation{existingAlloc}, &newDep.Spec.DeploymentProfile)
+	_, err := checkL3CacheCapacity(device, reserved, &newDep.Spec.DeploymentProfile)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "exceeds available exclusive l3 cache")
 
 	// New deployment asks for 6Mi -> Total is 16Mi <= 16Mi, fits exactly
 	fittingDep := createTestDeploymentWithCache(nil, strPtr("6Mi"), margoNonStdAPI.DeploymentCacheRequirementAllocationExclusive)
-	exclusiveBytes, err := ValidateRequestedL3CacheCapacity(device, []DeploymentAllocation{existingAlloc}, &fittingDep.Spec.DeploymentProfile)
+	exclusiveBytes, err := checkL3CacheCapacity(device, reserved, &fittingDep.Spec.DeploymentProfile)
 	require.NoError(t, err)
 	assert.Equal(t, int64(6*1024*1024), exclusiveBytes)
 }
@@ -188,7 +204,7 @@ func TestHasDeviceCacheCapacityAndSupport_MissingOrZeroComponentCacheSize(t *tes
 		require.NoError(t, item.FromDeploymentProfileComponent(comp))
 		dep.Spec.DeploymentProfile.Components = []margoNonStdAPI.DeploymentExecutionProfile_Components_Item{item}
 
-		_, err := ValidateRequestedL3CacheCapacity(device, nil, &dep.Spec.DeploymentProfile)
+		_, err := checkL3CacheCapacity(device, constraintsCommon.AllocatedCapacity{}, &dep.Spec.DeploymentProfile)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "missing cache size for component \"comp-empty-size\"")
 	})
@@ -196,7 +212,7 @@ func TestHasDeviceCacheCapacityAndSupport_MissingOrZeroComponentCacheSize(t *tes
 	t.Run("component cache requirement with zero size returns error instead of falling back to profile", func(t *testing.T) {
 		dep := createTestDeploymentWithCache(strPtr("8Mi"), strPtr("0Mi"), margoNonStdAPI.DeploymentCacheRequirementAllocationExclusive)
 
-		_, err := ValidateRequestedL3CacheCapacity(device, nil, &dep.Spec.DeploymentProfile)
+		_, err := checkL3CacheCapacity(device, constraintsCommon.AllocatedCapacity{}, &dep.Spec.DeploymentProfile)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "invalid cache size for component \"comp-1\"")
 	})
