@@ -168,6 +168,51 @@ func TestValidateRequestedCpuCapacity_ComponentAndProfileResolution(t *testing.T
 		assert.Equal(t, float32(11.0), requested)
 	})
 
+	t.Run("falls back to profile CPU when components declare only cache or non-CPU DeviceConstraints", func(t *testing.T) {
+		profile := margoNonStdAPI.DeploymentExecutionProfile{
+			Type: margoNonStdAPI.DeploymentExecutionProfileTypeHelm,
+			DeviceConstraints: createCPUConstraints(
+				isolatedCPUReq(1.0),
+				isolatedCPUReq(1.0),
+				sharedCPUReq(1.0),
+			),
+		}
+		compWithCacheOnly := margoNonStdAPI.DeploymentProfileComponent{
+			Name: "caterpillar",
+			DeviceConstraints: &margoNonStdAPI.DeviceConstraints{
+				CapacityRequirements: &margoNonStdAPI.CapacityRequirements{
+					Cache: &[]margoNonStdAPI.DeploymentCacheRequirement{
+						{
+							Level:      margoNonStdAPI.L3,
+							Allocation: margoNonStdAPI.DeploymentCacheRequirementAllocationExclusive,
+							Size:       "8Mi",
+						},
+					},
+				},
+			},
+		}
+		var item margoNonStdAPI.DeploymentExecutionProfile_Components_Item
+		require.NoError(t, item.FromDeploymentProfileComponent(compWithCacheOnly))
+		profile.Components = []margoNonStdAPI.DeploymentExecutionProfile_Components_Item{item}
+
+		matcher := NewResourceMatcher()
+		req, err := matcher.ParseRequest(&profile)
+		require.NoError(t, err)
+
+		allocated := matcher.AllocatedCapacity(req)
+		assert.Equal(t, float32(2.0), allocated.IsolatedCPUCores)
+		assert.Equal(t, int64(8*1024*1024), allocated.ExclusiveL3CacheBytes)
+
+		// Device with only 1 isolated core must reject the profile-level 2 isolated cores
+		smallDevice := createTestDeviceWithCPUs(1.0, 4.0)
+		smallDevice.Properties.Cache = createTestDeviceWithCache("16Mi", []margoStdAPI.DeviceCapabilitiesManifestPropertiesCacheAllocationTypes{
+			margoStdAPI.DeviceCapabilitiesManifestPropertiesCacheAllocationTypesExclusive,
+		}).Properties.Cache
+		err = matcher.CheckCapacity(smallDevice, req, constraintsCommon.AllocatedCapacity{})
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrInsufficientCapacity)
+	})
+
 	t.Run("sums ceiled isolated CPU across multiple components", func(t *testing.T) {
 		comp1 := margoNonStdAPI.DeploymentProfileComponent{
 			Name:              "comp-1",
@@ -262,7 +307,7 @@ func TestValidateRequestedCpuCapacity_InactiveDeploymentsAndEdgeCases(t *testing
 		assert.ErrorIs(t, err, ErrInsufficientCapacity)
 	})
 
-	t.Run("nil cpu type defaults to shared", func(t *testing.T) {
+	t.Run("nil cpu type is preserved and does not allocate isolated cores", func(t *testing.T) {
 		device := createTestDeviceWithCPUs(0.0, 4.0)
 		profile := margoNonStdAPI.DeploymentExecutionProfile{
 			Type: margoNonStdAPI.DeploymentExecutionProfileTypeCompose,
@@ -276,25 +321,41 @@ func TestValidateRequestedCpuCapacity_InactiveDeploymentsAndEdgeCases(t *testing
 		require.NoError(t, err)
 		require.NotNil(t, req.Requirements.Cpu)
 		require.Len(t, *req.Requirements.Cpu, 1)
-		require.NotNil(t, (*req.Requirements.Cpu)[0].Type)
-		assert.Equal(t, margoStdAPI.DeploymentCpuRequirementTypeShared, *(*req.Requirements.Cpu)[0].Type)
+		assert.Nil(t, (*req.Requirements.Cpu)[0].Type)
 		assert.Equal(t, float32(2.0), (*req.Requirements.Cpu)[0].Cores)
 
 		require.NoError(t, matcher.CheckCapacity(device, req, constraintsCommon.AllocatedCapacity{}))
 		assert.Equal(t, float32(0), matcher.AllocatedCapacity(req).IsolatedCPUCores)
 	})
 
-	t.Run("rejects negative, NaN, and Inf core counts", func(t *testing.T) {
-		device := createTestDeviceWithCPUs(4.0, 0.0)
+	t.Run("rejects zero, negative, NaN, and Inf core counts regardless of type", func(t *testing.T) {
+		device := createTestDeviceWithCPUs(4.0, 4.0)
 
 		// Component-level negative core count
 		negativeCompProfile := createTestProfileWithCPU(t, nil, pointers.Ptr(float32(-1.0)))
 		_, err := checkCPUCapacity(device, constraintsCommon.AllocatedCapacity{}, &negativeCompProfile)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "core count must not be negative")
+		assert.ErrorIs(t, err, ErrInvalidCapacity)
+		assert.Contains(t, err.Error(), "core count must be > 0")
+
+		// Zero core count rejected for isolated, shared, and omitted cpu type
+		for _, zeroReq := range []margoNonStdAPI.DeploymentCpuRequirement{
+			isolatedCPUReq(0),
+			sharedCPUReq(0),
+			{Cores: 0},
+		} {
+			profile := margoNonStdAPI.DeploymentExecutionProfile{
+				Type:              margoNonStdAPI.DeploymentExecutionProfileTypeCompose,
+				DeviceConstraints: createCPUConstraints(zeroReq),
+			}
+			_, err := checkCPUCapacity(device, constraintsCommon.AllocatedCapacity{}, &profile)
+			require.Error(t, err)
+			assert.ErrorIs(t, err, ErrInvalidCapacity)
+			assert.Contains(t, err.Error(), "core count must be > 0")
+		}
 
 		// NaN and Inf core counts (cannot be JSON-marshaled into DeploymentExecutionProfile_Components_Item)
-		for _, invalidCores := range []float32{-1.0, float32(math.NaN()), float32(math.Inf(1))} {
+		for _, invalidCores := range []float32{0, -1.0, float32(math.NaN()), float32(math.Inf(1))} {
 			var req Request
 			err := (cpuHandler{}).parse([]scopedDeviceConstraints{{
 				scope:       `component "comp-invalid"`,

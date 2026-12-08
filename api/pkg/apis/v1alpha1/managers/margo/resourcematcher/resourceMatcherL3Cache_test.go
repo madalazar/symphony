@@ -126,6 +126,30 @@ func TestHasDeviceCacheCapacityAndSupport_FallsBackToProfile(t *testing.T) {
 	_, err = checkL3CacheCapacity(device, constraintsCommon.AllocatedCapacity{}, &oversized.Spec.DeploymentProfile)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrInsufficientCapacity)
+
+	// Component declares only CPU constraints while profile declares exclusive L3 cache:
+	// cache must still fall back to profile-level DeviceConstraints.
+	mixed := createTestDeploymentWithCache(strPtr("8Mi"), nil, margoNonStdAPI.DeploymentCacheRequirementAllocationExclusive)
+	compWithCPUOnly := margoNonStdAPI.DeploymentProfileComponent{
+		Name:              "comp-cpu-only",
+		DeviceConstraints: createCPUConstraints(isolatedCPUReq(1.0)),
+	}
+	var item margoNonStdAPI.DeploymentExecutionProfile_Components_Item
+	require.NoError(t, item.FromDeploymentProfileComponent(compWithCPUOnly))
+	mixed.Spec.DeploymentProfile.Components = []margoNonStdAPI.DeploymentExecutionProfile_Components_Item{item}
+
+	deviceWithBoth := createTestDeviceWithCache("16Mi", []margoStdAPI.DeviceCapabilitiesManifestPropertiesCacheAllocationTypes{
+		margoStdAPI.DeviceCapabilitiesManifestPropertiesCacheAllocationTypesExclusive,
+	})
+	deviceWithBoth.Properties.Cpus = createTestDeviceWithCPUs(4.0, 4.0).Properties.Cpus
+
+	matcher := NewResourceMatcher()
+	req, err := matcher.ParseRequest(&mixed.Spec.DeploymentProfile)
+	require.NoError(t, err)
+	require.NoError(t, matcher.CheckCapacity(deviceWithBoth, req, constraintsCommon.AllocatedCapacity{}))
+	allocated := matcher.AllocatedCapacity(req)
+	assert.Equal(t, float32(1.0), allocated.IsolatedCPUCores)
+	assert.Equal(t, int64(8*1024*1024), allocated.ExclusiveL3CacheBytes)
 }
 
 func TestHasDeviceCacheCapacityAndSupport_UnsupportedAllocationType(t *testing.T) {

@@ -25,28 +25,21 @@ func parseCpuRequirement(cpu margoNonStdAPI.DeploymentCpuRequirement, scope stri
 		return margoStdAPI.DeploymentCpuRequirement{}, fmt.Errorf("%w: invalid cpu requirement for %s: %w", ErrInvalidCapacity, scope, err)
 	}
 
-	cpuType := margoNonStdAPI.DeploymentCpuRequirementTypeShared
-	if cpu.Type != nil {
-		cpuType = *cpu.Type
-	}
-
-	normalizedCores := cpu.Cores
-	switch cpuType {
-	case margoNonStdAPI.DeploymentCpuRequirementTypeIsolated:
-		if cpu.Cores == 0 {
-			return margoStdAPI.DeploymentCpuRequirement{}, fmt.Errorf("%w: isolated cpu core count must be > 0 for %s", ErrInvalidCapacity, scope)
-		}
-		normalizedCores = float32(math.Ceil(float64(cpu.Cores)))
-	case margoNonStdAPI.DeploymentCpuRequirementTypeShared:
-	default:
-		return margoStdAPI.DeploymentCpuRequirement{}, fmt.Errorf("%w: unsupported cpu type %q for %s", ErrInvalidCapacity, cpuType, scope)
-	}
-
-	sbiType := margoStdAPI.DeploymentCpuRequirementType(cpuType)
 	dst := margoStdAPI.DeploymentCpuRequirement{
-		Cores: normalizedCores,
+		Cores: cpu.Cores,
 		Name:  cpu.Name,
-		Type:  &sbiType,
+	}
+
+	if cpu.Type != nil {
+		sbiType := margoStdAPI.DeploymentCpuRequirementType(*cpu.Type)
+		switch sbiType {
+		case margoStdAPI.DeploymentCpuRequirementTypeIsolated:
+			dst.Cores = float32(math.Ceil(float64(cpu.Cores)))
+		case margoStdAPI.DeploymentCpuRequirementTypeShared:
+		default:
+			return margoStdAPI.DeploymentCpuRequirement{}, fmt.Errorf("%w: unsupported cpu type %q for %s", ErrInvalidCapacity, sbiType, scope)
+		}
+		dst.Type = &sbiType
 	}
 	if cpu.Class != nil {
 		c := margoStdAPI.DeploymentCpuRequirementClass(*cpu.Class)
@@ -59,6 +52,7 @@ func parseCpuRequirement(cpu margoNonStdAPI.DeploymentCpuRequirement, scope stri
 		}
 		dst.Architectures = &archs
 	}
+
 	return dst, nil
 }
 
@@ -110,14 +104,14 @@ func (cpuHandler) hasRequirements(req Request) bool {
 	return req.Requirements.Cpu != nil && len(*req.Requirements.Cpu) > 0
 }
 
-// validateCoreCount ensures a core count is finite and non-negative.
+// validateCoreCount ensures a core count is finite and positive (> 0).
 func validateCoreCount(cores float32) error {
 	val := float64(cores)
 	if math.IsNaN(val) || math.IsInf(val, 0) {
 		return fmt.Errorf("core count must be a finite number, got %v", cores)
 	}
-	if cores < 0 {
-		return fmt.Errorf("core count must not be negative, got %v", cores)
+	if cores <= 0 {
+		return fmt.Errorf("core count must be > 0, got %v", cores)
 	}
 
 	return nil

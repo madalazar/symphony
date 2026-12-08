@@ -34,12 +34,12 @@ type resourceHandler interface {
 	hasRequirements(req Request) bool
 }
 
-func resolveScopedDeviceConstraints(profile *margoNonStdAPI.DeploymentExecutionProfile) ([]scopedDeviceConstraints, error) {
+func resolveScopedDeviceConstraints(profile *margoNonStdAPI.DeploymentExecutionProfile) (*scopedDeviceConstraints, []scopedDeviceConstraints, error) {
 	sources := make([]scopedDeviceConstraints, 0, len(profile.Components))
 	for _, comp := range profile.Components {
 		depComp, err := comp.AsDeploymentProfileComponent()
 		if err != nil {
-			return nil, fmt.Errorf("%w: failed to parse deployment profile component: %w", ErrInvalidCapacity, err)
+			return nil, nil, fmt.Errorf("%w: failed to parse deployment profile component: %w", ErrInvalidCapacity, err)
 		}
 		if depComp.DeviceConstraints == nil {
 			continue
@@ -49,17 +49,16 @@ func resolveScopedDeviceConstraints(profile *margoNonStdAPI.DeploymentExecutionP
 			constraints: depComp.DeviceConstraints,
 		})
 	}
-	if len(sources) > 0 {
-		return sources, nil
-	}
+
+	var profileSource *scopedDeviceConstraints
 	if profile.DeviceConstraints != nil {
-		return []scopedDeviceConstraints{{
+		profileSource = &scopedDeviceConstraints{
 			scope:       "deployment profile",
 			constraints: profile.DeviceConstraints,
-		}}, nil
+		}
 	}
 
-	return nil, nil
+	return profileSource, sources, nil
 }
 
 // ResourceMatcher delegates deployment resource parsing, merging, allocation accounting,
@@ -81,26 +80,33 @@ func NewResourceMatcher() *ResourceMatcher {
 // ParseRequest decodes a deployment profile once and resolves capacity requirements
 // across all registered resource handlers.
 //
-// Component-level DeviceConstraints take precedence over profile-level DeviceConstraints:
-// if any component declares DeviceConstraints, those are parsed; otherwise the
-// profile-level DeviceConstraints are used.
+// Precedence is resolved per resource type: if any component declares requirements
+// for a given resource (e.g., CPU or cache), those component-level requirements are
+// used; otherwise, the profile-level DeviceConstraints are checked as a fallback.
 func (m *ResourceMatcher) ParseRequest(profile *margoNonStdAPI.DeploymentExecutionProfile) (Request, error) {
 	if profile == nil {
 		return Request{}, nil
 	}
 
-	sources, err := resolveScopedDeviceConstraints(profile)
+	profileSource, componentSources, err := resolveScopedDeviceConstraints(profile)
 	if err != nil {
 		return Request{}, err
 	}
-	if len(sources) == 0 {
+	if profileSource == nil && len(componentSources) == 0 {
 		return Request{}, nil
 	}
 
 	var req Request
 	for _, handler := range m.handlers {
-		if err := handler.parse(sources, &req); err != nil {
-			return Request{}, err
+		if len(componentSources) > 0 {
+			if err := handler.parse(componentSources, &req); err != nil {
+				return Request{}, err
+			}
+		}
+		if !handler.hasRequirements(req) && profileSource != nil {
+			if err := handler.parse([]scopedDeviceConstraints{*profileSource}, &req); err != nil {
+				return Request{}, err
+			}
 		}
 	}
 
