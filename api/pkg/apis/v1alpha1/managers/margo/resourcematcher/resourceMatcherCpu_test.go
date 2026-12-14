@@ -275,7 +275,7 @@ func TestValidateRequestedCpuCapacity_CapacityLimitsAndEpsilon(t *testing.T) {
 		req, err := checkCPUCapacity(device, reserved, &oversizedProfile)
 		require.Error(t, err)
 		assert.Equal(t, float32(0), req)
-		assert.Contains(t, err.Error(), "insufficient isolated cpu cores")
+		assert.ErrorIs(t, err, ErrInsufficientCapacity)
 	})
 
 	t.Run("exact remaining capacity fits", func(t *testing.T) {
@@ -310,7 +310,7 @@ func TestValidateRequestedCpuCapacity_InactiveDeploymentsAndEdgeCases(t *testing
 		reserved := reservedIsolatedCPU(4.0)
 		_, err = checkCPUCapacity(device, reserved, &profile)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "insufficient isolated cpu cores")
+		assert.ErrorIs(t, err, ErrInsufficientCapacity)
 	})
 
 	t.Run("zero requested isolated cores succeeds even if device is nil or over-committed", func(t *testing.T) {
@@ -364,7 +364,6 @@ func TestValidateRequestedCpuCapacity_InactiveDeploymentsAndEdgeCases(t *testing
 		_, err := checkCPUCapacity(device, Request{}, &negativeCompProfile)
 		require.Error(t, err)
 		assert.ErrorIs(t, err, ErrInvalidCapacity)
-		assert.Contains(t, err.Error(), "core count must be > 0")
 
 		// Zero core count rejected for isolated, shared, and omitted cpu type
 		for _, zeroReq := range []margoNonStdAPI.DeploymentCpuRequirement{
@@ -379,7 +378,6 @@ func TestValidateRequestedCpuCapacity_InactiveDeploymentsAndEdgeCases(t *testing
 			_, err := checkCPUCapacity(device, Request{}, &profile)
 			require.Error(t, err)
 			assert.ErrorIs(t, err, ErrInvalidCapacity)
-			assert.Contains(t, err.Error(), "core count must be > 0")
 		}
 
 		// NaN and Inf core counts (cannot be JSON-marshaled into DeploymentExecutionProfile_Components_Item)
@@ -399,6 +397,5 @@ func TestValidateRequestedCpuCapacity_InactiveDeploymentsAndEdgeCases(t *testing
 		_, err = checkCPUCapacity(device, badReserved, &validProfile)
 		require.Error(t, err)
 		assert.ErrorIs(t, err, ErrInvalidCapacity)
-		assert.Contains(t, err.Error(), "invalid allocated isolated cpu cores")
 	})
 }

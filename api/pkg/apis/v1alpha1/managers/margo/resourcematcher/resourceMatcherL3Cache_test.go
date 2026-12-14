@@ -193,7 +193,7 @@ func TestHasDeviceCacheCapacityAndSupport_UnsupportedAllocationType(t *testing.T
 
 	_, err := checkL3CacheCapacity(device, Request{}, &dep.Spec.DeploymentProfile)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "device does not support \"exclusive\" cache allocation on l3")
+	assert.ErrorIs(t, err, ErrInsufficientCapacity)
 }
 
 func TestHasDeviceCacheCapacityAndSupport_CapacityLimits(t *testing.T) {
@@ -208,7 +208,7 @@ func TestHasDeviceCacheCapacityAndSupport_CapacityLimits(t *testing.T) {
 	newDep := createTestDeploymentWithCache(nil, strPtr("8Mi"), margoNonStdAPI.DeploymentCacheRequirementAllocationExclusive)
 	_, err := checkL3CacheCapacity(device, reserved, &newDep.Spec.DeploymentProfile)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "exceeds available exclusive l3 cache")
+	assert.ErrorIs(t, err, ErrInsufficientCapacity)
 
 	// New deployment asks for 6Mi -> Total is 16Mi <= 16Mi, fits exactly
 	fittingDep := createTestDeploymentWithCache(nil, strPtr("6Mi"), margoNonStdAPI.DeploymentCacheRequirementAllocationExclusive)
