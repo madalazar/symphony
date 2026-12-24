@@ -17,11 +17,11 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/eclipse-symphony/symphony/api/internal/margotest"
 	sym_mgr "github.com/eclipse-symphony/symphony/api/pkg/apis/v1alpha1/managers/margo"
 	"github.com/eclipse-symphony/symphony/coa/pkg/apis/v1alpha2"
 	coa_ctx "github.com/eclipse-symphony/symphony/coa/pkg/apis/v1alpha2/contexts"
@@ -481,7 +481,7 @@ func TestDeviceMgmtVendor_ListDevices_AppPackageEligibility(t *testing.T) {
 	}
 
 	loadAppDesc := func(fileName string) *nbiModels.AppDescription {
-		rawYAML, err := os.ReadFile(filepath.Join("..", "..", "managers", "margo", "testdata", fileName))
+		rawYAML, err := os.ReadFile(margotest.ManagersTestdataPath(t, fileName))
 		require.NoError(t, err)
 		jsonBytes, err := yaml.YAMLToJSON(rawYAML)
 		require.NoError(t, err)

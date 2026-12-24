@@ -6,10 +6,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/eclipse-symphony/symphony/api/internal/margotest"
 	"github.com/ghodss/yaml"
 	nbiModels "github.com/margo/sandbox/non-standard/generatedCode/wfm/nbi"
 	p "github.com/margo/sandbox/shared-lib/pointers"
@@ -129,14 +129,6 @@ func withContractLabels(
 	}
 	device.Labels = &result
 	return device
-}
-
-func vendorWorkspaceRoot(t *testing.T) string {
-	t.Helper()
-	_, currentFile, _, ok := runtime.Caller(0)
-	require.True(t, ok, "runtime.Caller must succeed")
-	// vendors/margo -> v1alpha1 -> apis -> pkg -> api -> symphony -> workspace root
-	return filepath.Clean(filepath.Join(filepath.Dir(currentFile), "../../../../../../../"))
 }
 
 func TestCapabilitiesContract_RTSerialization(t *testing.T) {
@@ -305,7 +297,7 @@ func TestCapabilitiesContract_RTSerialization(t *testing.T) {
 }
 
 func TestCapabilitiesContract_CanonicalJSONFixture(t *testing.T) {
-	canonicalBytes, err := os.ReadFile(filepath.Join("testdata", "canonical-device-capabilities.json"))
+	canonicalBytes, err := os.ReadFile(margotest.VendorsTestdataPath(t, "canonical-device-capabilities.json"))
 	require.NoError(t, err, "reading testdata/canonical-device-capabilities.json must succeed")
 
 	var manifest clModels.DeviceCapabilitiesManifest
@@ -365,11 +357,12 @@ func TestCapabilitiesContract_CanonicalJSONFixture(t *testing.T) {
 }
 
 func TestCapabilitiesContract_OpenAPISpecsAlignment(t *testing.T) {
-	wsRoot := vendorWorkspaceRoot(t)
-
-	nbiSpecPath := filepath.Join(wsRoot, "sandbox", "non-standard", "spec", "wfm-nbi.yaml")
-	sbiSnapshotPath := filepath.Join(wsRoot, "sandbox", "standard", "snapshot.spec.yaml")
-	sbiUpstreamSpecPath := filepath.Join(wsRoot, "specification", "system-design", "specification", "margo-management-interface", "workload-management-api-1.0.0-rc.3.yaml")
+	nbiSpecPath := margotest.RequireSiblingPath(t, "sandbox", "non-standard", "spec", "wfm-nbi.yaml")
+	sbiSnapshotPath := margotest.RequireSiblingPath(t, "sandbox", "standard", "snapshot.spec.yaml")
+	sbiUpstreamSpecPath := margotest.RequireSiblingPath(
+		t,
+		"specification", "system-design", "specification", "margo-management-interface", "workload-management-api-1.0.0-rc.3.yaml",
+	)
 
 	nbiBytes, err := os.ReadFile(nbiSpecPath)
 	require.NoError(t, err, "must read sandbox/non-standard/spec/wfm-nbi.yaml")
@@ -381,25 +374,23 @@ func TestCapabilitiesContract_OpenAPISpecsAlignment(t *testing.T) {
 	require.NoError(t, yaml.Unmarshal(nbiBytes, &nbiDoc))
 	require.NoError(t, yaml.Unmarshal(sbiSnapshotBytes, &sbiDoc))
 
-	if upstreamBytes, err := os.ReadFile(sbiUpstreamSpecPath); err == nil {
-		var upstreamDoc map[string]interface{}
-		require.NoError(t, yaml.Unmarshal(upstreamBytes, &upstreamDoc))
-		assert.Equal(t, upstreamDoc, sbiDoc,
-			"sandbox/standard/snapshot.spec.yaml parsed OpenAPI structure must match workload-management-api-1.0.0-rc.3.yaml")
-	} else {
-		require.NoError(t, err, "must read upstream SBI spec %s", sbiUpstreamSpecPath)
-	}
+	upstreamBytes, err := os.ReadFile(sbiUpstreamSpecPath)
+	require.NoError(t, err, "must read upstream SBI spec %s", sbiUpstreamSpecPath)
+	var upstreamDoc map[string]interface{}
+	require.NoError(t, yaml.Unmarshal(upstreamBytes, &upstreamDoc))
+	assert.Equal(t, upstreamDoc, sbiDoc,
+		"sandbox/standard/snapshot.spec.yaml parsed OpenAPI structure must match workload-management-api-1.0.0-rc.3.yaml")
 
 	// Validate RT capability, constraint, and workload schema structure in both SBI and NBI specs
 	assertOpenAPISchemaPropertiesAndEnums(t, sbiDoc, nbiDoc)
 
 	// Strictly validate all testdata JSON & YAML fixtures against the OpenAPI 3.0 schemas in SBI and NBI specs
 	validateFixtureAgainstOpenAPISchema(t, sbiDoc, "DeviceCapabilitiesManifest",
-		filepath.Join("testdata", "canonical-device-capabilities.json"))
+		margotest.VendorsTestdataPath(t, "canonical-device-capabilities.json"))
 	validateFixtureAgainstOpenAPISchema(t, sbiDoc, "DeviceCapabilitiesManifest",
-		filepath.Join(wsRoot, "symphony", "api", "pkg", "apis", "v1alpha1", "managers", "margo", "testdata", "k3s-device-capabilities.json"))
+		margotest.ManagersTestdataPath(t, "k3s-device-capabilities.json"))
 	validateFixtureAgainstOpenAPISchema(t, sbiDoc, "DeviceCapabilitiesManifest",
-		filepath.Join(wsRoot, "symphony", "api", "pkg", "apis", "v1alpha1", "managers", "margo", "testdata", "compose-device-capabilities.json"))
+		margotest.ManagersTestdataPath(t, "compose-device-capabilities.json"))
 
 	for _, pkgFile := range []string{
 		"rt-benchmark-experiment-margo.yaml",
@@ -407,8 +398,7 @@ func TestCapabilitiesContract_OpenAPISpecsAlignment(t *testing.T) {
 		"rt-benchmark-iecache-margo.yaml",
 		"rt-benchmark-iscache-margo.yaml",
 	} {
-		validateMargoYAMLRTSubschemas(t, nbiDoc,
-			filepath.Join(wsRoot, "symphony", "api", "pkg", "apis", "v1alpha1", "managers", "margo", "testdata", pkgFile))
+		validateMargoYAMLRTSubschemas(t, nbiDoc, margotest.ManagersTestdataPath(t, pkgFile))
 	}
 
 	// Verify SBI /api/v1/capabilities/{deviceId} PUT endpoint and RT capability schemas exist in spec
@@ -460,10 +450,11 @@ func assertOpenAPISchemaPropertiesAndEnums(t *testing.T, sbiDoc, nbiDoc map[stri
 
 	// Shared RT schemas that must stay structurally aligned between SBI and NBI
 	sharedSpecs := []struct {
-		schemaName   string
-		requiredKeys []string
-		propTypes    map[string]string
-		propEnums    map[string][]interface{}
+		schemaName      string
+		requiredKeys    []string
+		nbiRequiredKeys []string
+		propTypes       map[string]string
+		propEnums       map[string][]interface{}
 	}{
 		{
 			schemaName:   "DeploymentCpuRequirement",
@@ -481,8 +472,9 @@ func assertOpenAPISchemaPropertiesAndEnums(t *testing.T, sbiDoc, nbiDoc map[stri
 			},
 		},
 		{
-			schemaName:   "DeploymentCacheRequirement",
-			requiredKeys: []string{"level", "allocation"},
+			schemaName:      "DeploymentCacheRequirement",
+			requiredKeys:    []string{"level", "allocation"},
+			nbiRequiredKeys: []string{"level", "allocation", "size"},
 			propTypes: map[string]string{
 				"level":      "string",
 				"allocation": "string",
@@ -522,10 +514,14 @@ func assertOpenAPISchemaPropertiesAndEnums(t *testing.T, sbiDoc, nbiDoc map[stri
 			schemaObj, ok := schemas[spec.schemaName].(map[string]interface{})
 			require.True(t, ok, "%s schema %s must be an object", docLabel, spec.schemaName)
 
-			if len(spec.requiredKeys) > 0 {
+			expectedReqKeys := spec.requiredKeys
+			if docLabel == "NBI" && len(spec.nbiRequiredKeys) > 0 {
+				expectedReqKeys = spec.nbiRequiredKeys
+			}
+			if len(expectedReqKeys) > 0 {
 				reqSlice, ok := schemaObj["required"].([]interface{})
 				require.True(t, ok, "%s.%s must declare required fields", docLabel, spec.schemaName)
-				assert.ElementsMatch(t, toInterfaceSlice(spec.requiredKeys), reqSlice, "%s.%s required fields mismatch", docLabel, spec.schemaName)
+				assert.ElementsMatch(t, toInterfaceSlice(expectedReqKeys), reqSlice, "%s.%s required fields mismatch", docLabel, spec.schemaName)
 			}
 
 			props, ok := schemaObj["properties"].(map[string]interface{})
