@@ -44,11 +44,11 @@ func runWithStubTB(fn func(tb testing.TB)) *stubTB {
 }
 
 func TestIntraSymphonyTestdataPaths(t *testing.T) {
-	apiRoot := APIRoot(t)
-	assert.FileExists(t, filepath.Join(apiRoot, "go.mod"))
+	gotAPIRoot := apiRoot(t)
+	assert.FileExists(t, filepath.Join(gotAPIRoot, "go.mod"))
 
-	repoRoot := RepoRoot(t)
-	assert.Equal(t, filepath.Dir(apiRoot), repoRoot)
+	gotRepoRoot := repoRoot(t)
+	assert.Equal(t, filepath.Dir(gotAPIRoot), gotRepoRoot)
 
 	mgrFixture := ManagersTestdataPath(t, "rt-benchmark-experiment-margo.yaml")
 	assert.FileExists(t, mgrFixture)
@@ -109,4 +109,55 @@ func TestRequireSiblingPath_AbsentPathStrictFails(t *testing.T) {
 	assert.False(t, stub.skipped, "absent sibling path must not skip when strict mode is enabled")
 	assert.False(t, continued, "execution must stop after Fatalf")
 	assert.Contains(t, stub.msg, "snapshot.spec.yaml")
+}
+
+func TestRequireCommand_PresentReturnsPath(t *testing.T) {
+	binDir := t.TempDir()
+	toolPath := filepath.Join(binDir, "fake-margo-tool")
+	require.NoError(t, os.WriteFile(toolPath, []byte("#!/bin/sh\nexit 0\n"), 0755))
+
+	t.Setenv("PATH", binDir)
+	t.Setenv(StrictWorkspaceChecksEnv, "")
+
+	var got string
+	stub := runWithStubTB(func(tb testing.TB) {
+		got = RequireCommand(tb, "fake-margo-tool")
+	})
+
+	assert.False(t, stub.skipped, "present command must not skip")
+	assert.False(t, stub.failed, "present command must not fail")
+	assert.Equal(t, toolPath, got)
+}
+
+func TestRequireCommand_MissingDefaultSkips(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv(StrictWorkspaceChecksEnv, "")
+
+	continued := false
+	stub := runWithStubTB(func(tb testing.TB) {
+		RequireCommand(tb, "nonexistent-margo-cli-tool")
+		continued = true
+	})
+
+	assert.True(t, stub.skipped, "missing command must skip by default")
+	assert.False(t, stub.failed, "missing command must not fail by default")
+	assert.False(t, continued, "execution must stop after Skipf")
+	assert.Contains(t, stub.msg, StrictWorkspaceChecksEnv)
+	assert.Contains(t, stub.msg, "nonexistent-margo-cli-tool")
+}
+
+func TestRequireCommand_MissingStrictFails(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv(StrictWorkspaceChecksEnv, "1")
+
+	continued := false
+	stub := runWithStubTB(func(tb testing.TB) {
+		RequireCommand(tb, "nonexistent-margo-cli-tool")
+		continued = true
+	})
+
+	assert.True(t, stub.failed, "missing command must fail loudly when strict mode is enabled")
+	assert.False(t, stub.skipped, "missing command must not skip when strict mode is enabled")
+	assert.False(t, continued, "execution must stop after Fatalf")
+	assert.Contains(t, stub.msg, "nonexistent-margo-cli-tool")
 }

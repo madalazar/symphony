@@ -26,7 +26,6 @@ type rawMargoYAML struct {
 
 type rawDeploymentProfile struct {
 	Type              string                `yaml:"type"`
-	ID                string                `yaml:"id"`
 	Components        []rawComponent        `yaml:"components"`
 	DeviceConstraints *rawDeviceConstraints `yaml:"deviceConstraints"`
 }

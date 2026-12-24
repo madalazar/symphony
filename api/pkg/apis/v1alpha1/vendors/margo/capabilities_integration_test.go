@@ -25,8 +25,6 @@ import (
 	sym_mgr "github.com/eclipse-symphony/symphony/api/pkg/apis/v1alpha1/managers/margo"
 	"github.com/eclipse-symphony/symphony/coa/pkg/apis/v1alpha2"
 	coa_ctx "github.com/eclipse-symphony/symphony/coa/pkg/apis/v1alpha2/contexts"
-	"github.com/eclipse-symphony/symphony/coa/pkg/apis/v1alpha2/providers/states"
-	"github.com/eclipse-symphony/symphony/coa/pkg/apis/v1alpha2/providers/states/memorystate"
 	"github.com/ghodss/yaml"
 	nbiModels "github.com/margo/sandbox/non-standard/generatedCode/wfm/nbi"
 	wfmCli "github.com/margo/sandbox/poc/wfm/cli"
@@ -171,57 +169,13 @@ func (m *mockTLSConn) ConnectionState() tls.ConnectionState {
 	return m.state
 }
 
-type resourceScopedMemoryStateProvider struct {
-	*memorystate.MemoryStateProvider
-}
-
-func scopeVendorStateMetadata(meta map[string]interface{}) map[string]interface{} {
-	if meta == nil {
-		return nil
-	}
-	copied := make(map[string]interface{}, len(meta))
-	for k, v := range meta {
-		copied[k] = v
-	}
-	ns, _ := meta["namespace"].(string)
-	res, _ := meta["resource"].(string)
-	kind, _ := meta["kind"].(string)
-	if res != "" || kind != "" {
-		copied["namespace"] = fmt.Sprintf("%s/%s/%s", ns, res, kind)
-	}
-	return copied
-}
-
-func (p *resourceScopedMemoryStateProvider) Upsert(ctx context.Context, req states.UpsertRequest) (string, error) {
-	req.Metadata = scopeVendorStateMetadata(req.Metadata)
-	return p.MemoryStateProvider.Upsert(ctx, req)
-}
-
-func (p *resourceScopedMemoryStateProvider) Delete(ctx context.Context, req states.DeleteRequest) error {
-	req.Metadata = scopeVendorStateMetadata(req.Metadata)
-	return p.MemoryStateProvider.Delete(ctx, req)
-}
-
-func (p *resourceScopedMemoryStateProvider) Get(ctx context.Context, req states.GetRequest) (states.StateEntry, error) {
-	req.Metadata = scopeVendorStateMetadata(req.Metadata)
-	return p.MemoryStateProvider.Get(ctx, req)
-}
-
-func (p *resourceScopedMemoryStateProvider) List(ctx context.Context, req states.ListRequest) ([]states.StateEntry, string, error) {
-	req.Metadata = scopeVendorStateMetadata(req.Metadata)
-	return p.MemoryStateProvider.List(ctx, req)
-}
-
 func setupDeviceAgentVendor(t *testing.T) (*DeviceAgentVendor, *sym_mgr.DeviceManager) {
 	t.Helper()
 
-	baseProvider := &memorystate.MemoryStateProvider{}
-	err := baseProvider.Init(memorystate.MemoryStateProviderConfig{})
-	require.NoError(t, err)
-	stateProvider := &resourceScopedMemoryStateProvider{MemoryStateProvider: baseProvider}
+	stateProvider := margotest.NewResourceScopedMemoryStateProvider(t)
 
 	vContext := &coa_ctx.VendorContext{}
-	err = vContext.Init(nil)
+	err := vContext.Init(nil)
 	require.NoError(t, err)
 
 	mContext := &coa_ctx.ManagerContext{}
@@ -255,11 +209,27 @@ func findCapabilitiesPutEndpoint(t *testing.T, vendor *DeviceAgentVendor) v1alph
 	return v1alpha2.Endpoint{}
 }
 
-func startCapabilitiesMTLSServer(t *testing.T, caFixture certAuthorityFixture, vendor *DeviceAgentVendor) *httptest.Server {
-	t.Helper()
-	putCapEndpoint := findCapabilitiesPutEndpoint(t, vendor)
+func coaStateToHTTPStatus(state v1alpha2.State) int {
+	switch state {
+	case v1alpha2.OK:
+		return http.StatusOK
+	case v1alpha2.Created:
+		return http.StatusCreated
+	case v1alpha2.Accepted:
+		return http.StatusAccepted
+	case v1alpha2.BadRequest:
+		return http.StatusBadRequest
+	case v1alpha2.Unauthorized:
+		return http.StatusUnauthorized
+	case v1alpha2.NotFound:
+		return http.StatusNotFound
+	default:
+		return http.StatusInternalServerError
+	}
+}
 
-	httpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func newCapabilitiesHTTPHandler(putCapEndpoint v1alpha2.Endpoint) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		const pathPrefix = "/api/v1/capabilities/"
 		if r.Method != http.MethodPut || !strings.HasPrefix(r.URL.Path, pathPrefix) || len(r.URL.Path) <= len(pathPrefix) {
 			http.Error(w, "method or path not allowed", http.StatusMethodNotAllowed)
@@ -307,29 +277,15 @@ func startCapabilitiesMTLSServer(t *testing.T, caFixture certAuthorityFixture, v
 			w.Header().Set("Content-Type", coaResp.ContentType)
 		}
 
-		statusCode := http.StatusOK
-		switch coaResp.State {
-		case v1alpha2.OK:
-			statusCode = http.StatusOK
-		case v1alpha2.Created:
-			statusCode = http.StatusCreated
-		case v1alpha2.Accepted:
-			statusCode = http.StatusAccepted
-		case v1alpha2.BadRequest:
-			statusCode = http.StatusBadRequest
-		case v1alpha2.Unauthorized:
-			statusCode = http.StatusUnauthorized
-		case v1alpha2.NotFound:
-			statusCode = http.StatusNotFound
-		default:
-			statusCode = http.StatusInternalServerError
-		}
-
-		w.WriteHeader(statusCode)
+		w.WriteHeader(coaStateToHTTPStatus(coaResp.State))
 		_, _ = w.Write(coaResp.Body)
 	})
+}
 
-	server := httptest.NewUnstartedServer(httpHandler)
+func startCapabilitiesMTLSServer(t *testing.T, caFixture certAuthorityFixture, vendor *DeviceAgentVendor) *httptest.Server {
+	t.Helper()
+	putCapEndpoint := findCapabilitiesPutEndpoint(t, vendor)
+	server := httptest.NewUnstartedServer(newCapabilitiesHTTPHandler(putCapEndpoint))
 	server.TLS = caFixture.serverTLSConfig
 	server.StartTLS()
 	t.Cleanup(server.Close)
@@ -742,6 +698,66 @@ func TestCapabilitiesHTTPIntegration_LegacyStringMemoryRejected(t *testing.T) {
 
 	_, err = deviceMgr.Database.GetDevice(context.Background(), deviceID)
 	require.Error(t, err, "rejected legacy string memory payload must not persist a device record")
+	var coaErr v1alpha2.COAError
+	require.ErrorAs(t, err, &coaErr, "missing device lookup must return a COAError")
+	assert.Equal(t, v1alpha2.NotFound, coaErr.State, "rejected device must not exist in database")
+}
+
+func loadNBIAppDescriptionFixture(t *testing.T, fileName string) *nbiModels.AppDescription {
+	t.Helper()
+	rawYAML, err := os.ReadFile(margotest.ManagersTestdataPath(t, fileName))
+	require.NoError(t, err)
+	jsonBytes, err := yaml.YAMLToJSON(rawYAML)
+	require.NoError(t, err)
+	var desc nbiModels.AppDescription
+	require.NoError(t, json.Unmarshal(jsonBytes, &desc))
+	return &desc
+}
+
+func buildEligibilityContractDevice(
+	id string,
+	depType sbiModels.DeviceCapabilitiesManifestPropertiesSupportedDeploymentTypes,
+	memSize string,
+) *sbiModels.DeviceCapabilitiesManifest {
+	d := buildContractTestDevice(id, "Industrial Edge", "RT-Node", "SN-"+id)
+	withContractCPU(
+		d,
+		sbiModels.DeviceCapabilitiesManifestPropertiesCpusArchitectureAmd64,
+		sbiModels.DeviceCapabilitiesManifestPropertiesCpusClassPerformance,
+		sbiModels.DeviceCapabilitiesManifestPropertiesCpusTypeIsolated,
+		4.0,
+		2400.0,
+		4800.0,
+	)
+	withContractCache(
+		d,
+		sbiModels.DeviceCapabilitiesManifestPropertiesCacheLevelL3,
+		[]sbiModels.DeviceCapabilitiesManifestPropertiesCacheAllocationTypes{
+			sbiModels.DeviceCapabilitiesManifestPropertiesCacheAllocationTypesExclusive,
+			sbiModels.DeviceCapabilitiesManifestPropertiesCacheAllocationTypesShared,
+		},
+		"9216Ki",
+	)
+	withContractMemory(d, memSize, []sbiModels.DeviceCapabilitiesManifestPropertiesMemoryBandwidthAllocationTypes{sbiModels.PercentThrottling})
+	d.Properties.Storage = p.Ptr("64Gi")
+	d.Properties.SupportedDeploymentTypes = &[]sbiModels.DeviceCapabilitiesManifestPropertiesSupportedDeploymentTypes{depType}
+	d.Properties.SupportedRuntimes = &[]sbiModels.DeviceCapabilitiesManifestPropertiesSupportedRuntimes{
+		sbiModels.DeviceCapabilitiesManifestPropertiesSupportedRuntimesOci,
+	}
+	return d
+}
+
+func decodeDeviceListByID(t *testing.T, resp v1alpha2.COAResponse) map[string]nbiModels.DeviceManifestResp {
+	t.Helper()
+	require.Equal(t, v1alpha2.OK, resp.State)
+	var listResp nbiModels.DeviceListResp
+	require.NoError(t, json.Unmarshal(resp.Body, &listResp))
+	byID := make(map[string]nbiModels.DeviceManifestResp, len(listResp.Items))
+	for _, item := range listResp.Items {
+		require.NotNil(t, item.Id)
+		byID[*item.Id] = item
+	}
+	return byID
 }
 
 func TestDeviceMgmtVendor_ListDevices_AppPackageEligibility(t *testing.T) {
@@ -751,18 +767,8 @@ func TestDeviceMgmtVendor_ListDevices_AppPackageEligibility(t *testing.T) {
 		DeviceManager: deviceMgr,
 	}
 
-	loadAppDesc := func(fileName string) *nbiModels.AppDescription {
-		rawYAML, err := os.ReadFile(margotest.ManagersTestdataPath(t, fileName))
-		require.NoError(t, err)
-		jsonBytes, err := yaml.YAMLToJSON(rawYAML)
-		require.NoError(t, err)
-		var desc nbiModels.AppDescription
-		require.NoError(t, json.Unmarshal(jsonBytes, &desc))
-		return &desc
-	}
-
-	expDesc := loadAppDesc("rt-benchmark-experiment-margo.yaml")
-	icoreDesc := loadAppDesc("rt-benchmark-icore-margo.yaml")
+	expDesc := loadNBIAppDescriptionFixture(t, "rt-benchmark-experiment-margo.yaml")
+	icoreDesc := loadNBIAppDescriptionFixture(t, "rt-benchmark-icore-margo.yaml")
 
 	require.NoError(t, deviceMgr.Database.UpsertAppPackage(ctx, sym_mgr.AppPackageDatabaseRow{
 		PackageRequest: nbiModels.ApplicationPackageManifestResp{
@@ -779,65 +785,24 @@ func TestDeviceMgmtVendor_ListDevices_AppPackageEligibility(t *testing.T) {
 		AppDescription: icoreDesc,
 	}))
 
-	buildDev := func(id string, depType sbiModels.DeviceCapabilitiesManifestPropertiesSupportedDeploymentTypes, memSize string) *sbiModels.DeviceCapabilitiesManifest {
-		d := buildContractTestDevice(id, "Industrial Edge", "RT-Node", "SN-"+id)
-		withContractCPU(
-			d,
-			sbiModels.DeviceCapabilitiesManifestPropertiesCpusArchitectureAmd64,
-			sbiModels.DeviceCapabilitiesManifestPropertiesCpusClassPerformance,
-			sbiModels.DeviceCapabilitiesManifestPropertiesCpusTypeIsolated,
-			4.0,
-			2400.0,
-			4800.0,
-		)
-		withContractCache(
-			d,
-			sbiModels.DeviceCapabilitiesManifestPropertiesCacheLevelL3,
-			[]sbiModels.DeviceCapabilitiesManifestPropertiesCacheAllocationTypes{
-				sbiModels.DeviceCapabilitiesManifestPropertiesCacheAllocationTypesExclusive,
-				sbiModels.DeviceCapabilitiesManifestPropertiesCacheAllocationTypesShared,
-			},
-			"9216Ki",
-		)
-		withContractMemory(d, memSize, []sbiModels.DeviceCapabilitiesManifestPropertiesMemoryBandwidthAllocationTypes{sbiModels.PercentThrottling})
-		d.Properties.Storage = p.Ptr("64Gi")
-		d.Properties.SupportedDeploymentTypes = &[]sbiModels.DeviceCapabilitiesManifestPropertiesSupportedDeploymentTypes{depType}
-		d.Properties.SupportedRuntimes = &[]sbiModels.DeviceCapabilitiesManifestPropertiesSupportedRuntimes{
-			sbiModels.DeviceCapabilitiesManifestPropertiesSupportedRuntimesOci,
-		}
-		return d
-	}
-
 	require.NoError(t, deviceMgr.Database.UpsertDevice(ctx, sym_mgr.DeviceDatabaseRow{
 		TargetId:         "helm-dev-01",
 		TargetSpiffeId:   "spiffe://margo.org/margo/wfm/symphony-01/client/helm-dev-01",
 		OnboardingStatus: nbiModels.DeviceOnboardStatusONBOARDED,
-		Capabilities:     buildDev("helm-dev-01", sbiModels.DeviceCapabilitiesManifestPropertiesSupportedDeploymentTypesHelm, "2048Mi"),
+		Capabilities:     buildEligibilityContractDevice("helm-dev-01", sbiModels.DeviceCapabilitiesManifestPropertiesSupportedDeploymentTypesHelm, "2048Mi"),
 	}))
 	require.NoError(t, deviceMgr.Database.UpsertDevice(ctx, sym_mgr.DeviceDatabaseRow{
 		TargetId:         "compose-dev-01",
 		TargetSpiffeId:   "spiffe://margo.org/margo/wfm/symphony-01/client/compose-dev-01",
 		OnboardingStatus: nbiModels.DeviceOnboardStatusONBOARDED,
-		Capabilities:     buildDev("compose-dev-01", sbiModels.DeviceCapabilitiesManifestPropertiesSupportedDeploymentTypesCompose, "2048Mi"),
+		Capabilities:     buildEligibilityContractDevice("compose-dev-01", sbiModels.DeviceCapabilitiesManifestPropertiesSupportedDeploymentTypesCompose, "2048Mi"),
 	}))
 	require.NoError(t, deviceMgr.Database.UpsertDevice(ctx, sym_mgr.DeviceDatabaseRow{
 		TargetId:         "lowmem-dev-01",
 		TargetSpiffeId:   "spiffe://margo.org/margo/wfm/symphony-01/client/lowmem-dev-01",
 		OnboardingStatus: nbiModels.DeviceOnboardStatusONBOARDED,
-		Capabilities:     buildDev("lowmem-dev-01", sbiModels.DeviceCapabilitiesManifestPropertiesSupportedDeploymentTypesHelm, "256Mi"),
+		Capabilities:     buildEligibilityContractDevice("lowmem-dev-01", sbiModels.DeviceCapabilitiesManifestPropertiesSupportedDeploymentTypesHelm, "256Mi"),
 	}))
-
-	decodeDeviceMap := func(resp v1alpha2.COAResponse) map[string]nbiModels.DeviceManifestResp {
-		require.Equal(t, v1alpha2.OK, resp.State)
-		var listResp nbiModels.DeviceListResp
-		require.NoError(t, json.Unmarshal(resp.Body, &listResp))
-		byID := make(map[string]nbiModels.DeviceManifestResp, len(listResp.Items))
-		for _, item := range listResp.Items {
-			require.NotNil(t, item.Id)
-			byID[*item.Id] = item
-		}
-		return byID
-	}
 
 	t.Run("Multi-profile package (rt-benchmark-experiment-suite) marks both helm and compose devices eligible", func(t *testing.T) {
 		resp := mgmtVendor.listDevices(v1alpha2.COARequest{
@@ -848,7 +813,7 @@ func TestDeviceMgmtVendor_ListDevices_AppPackageEligibility(t *testing.T) {
 				"appPackageId": *expDesc.Id,
 			},
 		})
-		byID := decodeDeviceMap(resp)
+		byID := decodeDeviceListByID(t, resp)
 		require.NotNil(t, byID["helm-dev-01"].Eligible)
 		assert.Equal(t, nbiModels.True, *byID["helm-dev-01"].Eligible, "helm device must be eligible for multi-profile experiment suite")
 		require.NotNil(t, byID["compose-dev-01"].Eligible)
@@ -867,7 +832,7 @@ func TestDeviceMgmtVendor_ListDevices_AppPackageEligibility(t *testing.T) {
 				"appPackageId": *icoreDesc.Id,
 			},
 		})
-		byID := decodeDeviceMap(resp)
+		byID := decodeDeviceListByID(t, resp)
 		require.NotNil(t, byID["compose-dev-01"].Eligible)
 		assert.Equal(t, nbiModels.False, *byID["compose-dev-01"].Eligible, "compose-only device must be ineligible for helm-only package")
 	})

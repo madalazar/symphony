@@ -75,12 +75,25 @@ func TestCreateDeployment_BenchmarkTestPackagesValidation(t *testing.T) {
 
 			_, err = generateDeploymentRequestViaCLI(t, *tc.pkg.Description.Id, *tc.pkg.Description.Id, composeDev.Properties.Id, "compose", pkgPath)
 			require.Error(t, err, "package %s (helm-only profile) must NOT match compose-only device in cli-yaml-gen.sh", *tc.pkg.Description.Id)
+			assert.Contains(t, err.Error(), "No strict profile-type match", "CLI error must report profile-type mismatch")
 		}
 	})
+
+	iecacheBinaryYAML := strings.ReplaceAll(
+		string(loadTestdataBytes(t, "rt-benchmark-iecache-margo.yaml")),
+		"KB",
+		"Ki",
+	)
+	iscacheBinaryYAML := strings.ReplaceAll(
+		string(loadTestdataBytes(t, "rt-benchmark-iscache-margo.yaml")),
+		"KB",
+		"Ki",
+	)
 
 	negativeCases := []struct {
 		name             string
 		deploymentName   string
+		deviceJSONFile   string
 		pkg              ApplicationPackage
 		wantErrSentinel  error
 		wantErrSubstring string
@@ -88,6 +101,7 @@ func TestCreateDeployment_BenchmarkTestPackagesValidation(t *testing.T) {
 		{
 			name:             "2.7.B rt-benchmark-icore-app fails isolated CPU validation on its target k3s device",
 			deploymentName:   "rt-icore-deploy",
+			deviceJSONFile:   "k3s-device-capabilities.json",
 			pkg:              icorePkg,
 			wantErrSentinel:  resourcematcher.ErrInsufficientCapacity,
 			wantErrSubstring: "insufficient isolated cpu cores: needs 11.0, device has 2.0 total, 0.0 already allocated, 2.0 remaining",
@@ -95,6 +109,7 @@ func TestCreateDeployment_BenchmarkTestPackagesValidation(t *testing.T) {
 		{
 			name:             "2.7.C rt-benchmark-iecache-app rejects decimal KB cache size with ErrInvalidCapacity on feature/rt resourcematcher",
 			deploymentName:   "rt-iecache-deploy",
+			deviceJSONFile:   "k3s-device-capabilities.json",
 			pkg:              iecachePkg,
 			wantErrSentinel:  resourcematcher.ErrInvalidCapacity,
 			wantErrSubstring: `invalid cache size for component "caterpillar": invalid quantity "120000KB"`,
@@ -102,48 +117,69 @@ func TestCreateDeployment_BenchmarkTestPackagesValidation(t *testing.T) {
 		{
 			name:             "2.7.D rt-benchmark-iscache-app rejects decimal KB cache size with ErrInvalidCapacity on feature/rt resourcematcher",
 			deploymentName:   "rt-iscache-deploy",
+			deviceJSONFile:   "k3s-device-capabilities.json",
 			pkg:              iscachePkg,
 			wantErrSentinel:  resourcematcher.ErrInvalidCapacity,
 			wantErrSubstring: `invalid cache size for component "caterpillar": invalid quantity "100000KB"`,
 		},
 		{
-			name:           "2.7.C2 IEC binary exclusive L3 cache request exceeding k3s device capacity fails with ErrInsufficientCapacity",
-			deploymentName: "rt-iecache-binary-deploy",
-			pkg: parseTestAppPackageFromYAML(t, strings.ReplaceAll(
-				string(loadTestdataBytes(t, "rt-benchmark-iecache-margo.yaml")),
-				"KB",
-				"Ki",
-			)),
+			name:             "2.7.C2 IEC binary exclusive L3 cache request exceeding k3s device capacity fails with ErrInsufficientCapacity",
+			deploymentName:   "rt-iecache-binary-deploy",
+			deviceJSONFile:   "k3s-device-capabilities.json",
+			pkg:              parseTestAppPackageFromYAML(t, iecacheBinaryYAML),
 			wantErrSentinel:  resourcematcher.ErrInsufficientCapacity,
 			wantErrSubstring: "exclusive cache requested 246272000 bytes exceeds available exclusive l3 cache 63438848 bytes (total 63438848, already allocated 0)",
 		},
 		{
-			name:           "2.7.D2 IEC binary shared L3 cache request exceeding k3s device capacity fails with ErrInsufficientCapacity",
-			deploymentName: "rt-iscache-binary-deploy",
-			pkg: parseTestAppPackageFromYAML(t, strings.ReplaceAll(
-				string(loadTestdataBytes(t, "rt-benchmark-iscache-margo.yaml")),
-				"KB",
-				"Ki",
-			)),
+			name:             "2.7.D2 IEC binary shared L3 cache request exceeding k3s device capacity fails with ErrInsufficientCapacity",
+			deploymentName:   "rt-iscache-binary-deploy",
+			deviceJSONFile:   "k3s-device-capabilities.json",
+			pkg:              parseTestAppPackageFromYAML(t, iscacheBinaryYAML),
 			wantErrSentinel:  resourcematcher.ErrInsufficientCapacity,
 			wantErrSubstring: "shared cache requested 102400000 bytes exceeds total available l3 cache 63438848 bytes",
+		},
+		{
+			name:           "2.7.C3 IEC binary exclusive L3 cache request exceeding compose device capacity fails with ErrInsufficientCapacity",
+			deploymentName: "rt-iecache-compose-deploy",
+			deviceJSONFile: "compose-device-capabilities.json",
+			pkg: parseTestAppPackageFromYAML(t, strings.Replace(
+				iecacheBinaryYAML,
+				"type: helm",
+				"type: compose",
+				1,
+			)),
+			wantErrSentinel:  resourcematcher.ErrInsufficientCapacity,
+			wantErrSubstring: "exclusive cache requested 246272000 bytes exceeds available exclusive l3 cache 235929600 bytes (total 235929600, already allocated 0)",
+		},
+		{
+			name:           "2.7.D3 IEC binary shared L3 cache request exceeding compose device capacity fails with ErrInsufficientCapacity",
+			deploymentName: "rt-iscache-compose-deploy",
+			deviceJSONFile: "compose-device-capabilities.json",
+			pkg: parseTestAppPackageFromYAML(t, strings.Replace(
+				strings.Replace(iscacheBinaryYAML, "type: helm", "type: compose", 1),
+				"size: 100000Ki",
+				"size: 240000Ki",
+				1,
+			)),
+			wantErrSentinel:  resourcematcher.ErrInsufficientCapacity,
+			wantErrSubstring: "shared cache requested 245760000 bytes exceeds total available l3 cache 235929600 bytes",
 		},
 	}
 
 	for _, tc := range negativeCases {
 		t.Run(tc.name, func(t *testing.T) {
 			deployMgr, _, db := setupTestMargoEnvironment(t, "deployment-manager")
-			k3sDev := parseDeviceCapabilitiesFromFile(t, "k3s-device-capabilities.json")
-			deviceID := k3sDev.Properties.Id
+			dev := parseDeviceCapabilitiesFromFile(t, tc.deviceJSONFile)
+			deviceID := dev.Properties.Id
 
 			require.NoError(t, db.UpsertDevice(ctx, DeviceDatabaseRow{
 				TargetId:         deviceID,
 				TargetSpiffeId:   "spiffe://margo.org/margo/wfm/symphony-01/client/" + deviceID,
 				OnboardingStatus: margoNonStdAPI.DeviceOnboardStatusONBOARDED,
-				Capabilities:     k3sDev,
+				Capabilities:     dev,
 			}))
 
-			req, err := buildDeploymentRequestForDevice(tc.deploymentName, tc.pkg, k3sDev)
+			req, err := buildDeploymentRequestForDevice(tc.deploymentName, tc.pkg, dev)
 			require.NoError(t, err)
 
 			resp, err := deployMgr.CreateDeployment(ctx, req, tc.pkg)
