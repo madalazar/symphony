@@ -1,0 +1,386 @@
+apiVersion: margo.org/v1-alpha1
+kind: ApplicationDescription
+id: rt-full-spec-suite
+metadata:
+  name: RT Full Spec Suite
+  description: >
+    Comprehensive real-time specification coverage suite exercising memory bandwidth
+    allocation (percent and MBps), all four workload scheduling classes (real-time,
+    deadline, best-effort, background), all CPU classes (performance, efficiency,
+    low-power) and core types (isolated, shared), L3 cache allocations, and
+    component-level eligibility rules across Helm and Docker Compose profiles.
+  version: 1.0.0
+  catalog:
+    application:
+      tagline: Full Margo RT specification coverage for Helm and Compose profiles
+      descriptionFile: ./resources/description.md
+      releaseNotes: ./resources/release-notes.md
+      licenseFile: ./resources/license.txt
+      tags: ["real-time", "deadline", "best-effort", "background", "bandwidth", "helm", "compose"]
+    organization:
+      - name: Industrial Edge Controls
+
+deploymentProfiles:
+  - type: helm
+    id: rt-full-spec-helm
+    description: Full RT specification Helm deployment profile.
+    components:
+      - name: rt-controller
+        properties:
+          repository: oci://harbor.machine:8443/library/rt-controller
+          revision: 1.0.0
+          wait: false
+          timeout: 5m0s
+        workload:
+          scheduling: real-time
+          priority: 90
+        deviceConstraints:
+          capacityRequirements:
+            cpu:
+              - name: rt-controller
+                cores: 1
+                class: performance
+                type: isolated
+                architectures:
+                  - amd64
+            cache:
+              - level: L3
+                allocation: exclusive
+                size: 4096Ki
+            memory:
+              size: 512Mi
+              bandwidthAllocation:
+                unit: percent
+                value: 35
+          eligibilityRules:
+            - propertySelector:
+                matchExpressions:
+                  - key: /supportedDeploymentTypes
+                    operator: In
+                    values:
+                      - "helm"
+                  - key: /workload/schedulingTypes
+                    operator: In
+                    values:
+                      - "real-time"
+              labelSelector:
+                matchExpressions:
+                  - key: rt-tier
+                    operator: In
+                    values:
+                      - "critical"
+
+      - name: dl-scheduler
+        properties:
+          repository: oci://harbor.machine:8443/library/dl-scheduler
+          revision: 1.0.0
+          wait: false
+          timeout: 5m0s
+        workload:
+          scheduling: deadline
+          deadline:
+            deadline: 20
+            period: 50
+            runtime: 8
+        deviceConstraints:
+          capacityRequirements:
+            cpu:
+              - name: dl-scheduler
+                cores: 1
+                class: performance
+                type: isolated
+                architectures:
+                  - amd64
+                  - arm64
+            cache:
+              - level: L3
+                allocation: shared
+                size: 2048Ki
+            memory:
+              size: 512Mi
+              bandwidthAllocation:
+                unit: MBps
+                value: 2400
+          eligibilityRules:
+            - propertySelector:
+                matchExpressions:
+                  - key: /workload/schedulingTypes
+                    operator: In
+                    values:
+                      - "deadline"
+
+      - name: be-telemetry
+        properties:
+          repository: oci://harbor.machine:8443/library/be-telemetry
+          revision: 1.0.0
+          wait: false
+          timeout: 3m0s
+        workload:
+          scheduling: best-effort
+          nice: 5
+        deviceConstraints:
+          capacityRequirements:
+            cpu:
+              - name: be-telemetry
+                cores: 1.5
+                class: efficiency
+                type: shared
+                architectures:
+                  - amd64
+            memory:
+              size: 256Mi
+              bandwidthAllocation:
+                unit: percent
+                value: 15
+          eligibilityRules:
+            - propertySelector:
+                matchExpressions:
+                  - key: /supportedRuntimes
+                    operator: In
+                    values:
+                      - "oci"
+              labelSelector:
+                matchExpressions:
+                  - key: zone
+                    operator: In
+                    values:
+                      - "edge-cell-a"
+
+      - name: bg-archiver
+        properties:
+          repository: oci://harbor.machine:8443/library/bg-archiver
+          revision: 1.0.0
+          wait: false
+          timeout: 3m0s
+        workload:
+          scheduling: background
+          nice: 19
+        deviceConstraints:
+          capacityRequirements:
+            cpu:
+              - name: bg-archiver
+                cores: 0.5
+                class: low-power
+                type: shared
+            memory:
+              size: 128Mi
+              bandwidthAllocation:
+                unit: MBps
+                value: 500
+          eligibilityRules:
+            - propertySelector:
+                matchExpressions:
+                  - key: /workload/schedulingTypes
+                    operator: In
+                    values:
+                      - "background"
+
+    deviceConstraints:
+      capacityRequirements:
+        memory:
+          size: 2048Mi
+          bandwidthAllocation:
+            unit: percent
+            value: 40
+        storage: 4Gi
+      eligibilityRules:
+        - propertySelector:
+            matchExpressions:
+              - key: /supportedDeploymentTypes
+                operator: In
+                values:
+                  - "helm"
+              - key: /supportedRuntimes
+                operator: In
+                values:
+                  - "oci"
+
+  - type: compose
+    id: rt-full-spec-compose
+    description: Full RT specification Docker Compose deployment profile.
+    components:
+      - name: rt_controller_compose
+        properties:
+          repository: oci://harbor.machine:8443/library/rt-controller-compose
+          revision: 1.0.0
+          wait: false
+          timeout: 5m0s
+        workload:
+          scheduling: real-time
+          priority: 90
+        deviceConstraints:
+          capacityRequirements:
+            cpu:
+              - name: rt_controller_compose
+                cores: 1
+                class: performance
+                type: isolated
+                architectures:
+                  - amd64
+            cache:
+              - level: L3
+                allocation: exclusive
+                size: 4096Ki
+            memory:
+              size: 512Mi
+              bandwidthAllocation:
+                unit: percent
+                value: 35
+          eligibilityRules:
+            - propertySelector:
+                matchExpressions:
+                  - key: /supportedDeploymentTypes
+                    operator: In
+                    values:
+                      - "compose"
+                  - key: /workload/schedulingTypes
+                    operator: In
+                    values:
+                      - "real-time"
+              labelSelector:
+                matchExpressions:
+                  - key: rt-tier
+                    operator: In
+                    values:
+                      - "critical"
+
+      - name: dl_scheduler_compose
+        properties:
+          repository: oci://harbor.machine:8443/library/dl-scheduler-compose
+          revision: 1.0.0
+          wait: false
+          timeout: 5m0s
+        workload:
+          scheduling: deadline
+          deadline:
+            deadline: 20
+            period: 50
+            runtime: 8
+        deviceConstraints:
+          capacityRequirements:
+            cpu:
+              - name: dl_scheduler_compose
+                cores: 1
+                class: performance
+                type: isolated
+                architectures:
+                  - amd64
+                  - arm64
+            cache:
+              - level: L3
+                allocation: shared
+                size: 2048Ki
+            memory:
+              size: 512Mi
+              bandwidthAllocation:
+                unit: MBps
+                value: 2400
+          eligibilityRules:
+            - propertySelector:
+                matchExpressions:
+                  - key: /workload/schedulingTypes
+                    operator: In
+                    values:
+                      - "deadline"
+
+      - name: be_telemetry_compose
+        properties:
+          repository: oci://harbor.machine:8443/library/be-telemetry-compose
+          revision: 1.0.0
+          wait: false
+          timeout: 3m0s
+        workload:
+          scheduling: best-effort
+          nice: 5
+        deviceConstraints:
+          capacityRequirements:
+            cpu:
+              - name: be_telemetry_compose
+                cores: 1.5
+                class: efficiency
+                type: shared
+                architectures:
+                  - amd64
+            memory:
+              size: 256Mi
+              bandwidthAllocation:
+                unit: percent
+                value: 15
+          eligibilityRules:
+            - propertySelector:
+                matchExpressions:
+                  - key: /supportedRuntimes
+                    operator: In
+                    values:
+                      - "oci"
+              labelSelector:
+                matchExpressions:
+                  - key: zone
+                    operator: In
+                    values:
+                      - "edge-cell-a"
+
+      - name: bg_archiver_compose
+        properties:
+          repository: oci://harbor.machine:8443/library/bg-archiver-compose
+          revision: 1.0.0
+          wait: false
+          timeout: 3m0s
+        workload:
+          scheduling: background
+          nice: 19
+        deviceConstraints:
+          capacityRequirements:
+            cpu:
+              - name: bg_archiver_compose
+                cores: 0.5
+                class: low-power
+                type: shared
+            memory:
+              size: 128Mi
+              bandwidthAllocation:
+                unit: MBps
+                value: 500
+          eligibilityRules:
+            - propertySelector:
+                matchExpressions:
+                  - key: /workload/schedulingTypes
+                    operator: In
+                    values:
+                      - "background"
+
+    deviceConstraints:
+      capacityRequirements:
+        memory:
+          size: 2048Mi
+          bandwidthAllocation:
+            unit: MBps
+            value: 4800
+        storage: 2Gi
+      eligibilityRules:
+        - propertySelector:
+            matchExpressions:
+              - key: /supportedDeploymentTypes
+                operator: In
+                values:
+                  - "compose"
+              - key: /supportedRuntimes
+                operator: In
+                values:
+                  - "oci"
+
+parameters:
+  controllerCycleUs:
+    value: 1000
+    targets:
+      - pointer: controller/cycleUs
+        components: ["rt-controller"]
+      - pointer: CONTROLLER_CYCLE_US
+        components: ["rt_controller_compose"]
+  telemetryIntervalMs:
+    value: 500
+    targets:
+      - pointer: telemetry/intervalMs
+        components: ["be-telemetry"]
+      - pointer: TELEMETRY_INTERVAL_MS
+        components: ["be_telemetry_compose"]
