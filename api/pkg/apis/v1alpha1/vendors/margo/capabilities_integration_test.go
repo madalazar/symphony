@@ -255,12 +255,8 @@ func findCapabilitiesPutEndpoint(t *testing.T, vendor *DeviceAgentVendor) v1alph
 	return v1alpha2.Endpoint{}
 }
 
-func TestCapabilitiesHTTPIntegration_Loopback(t *testing.T) {
-	// Ensure NewSbiHTTPClient's local "data/cache" directory is created inside a temporary directory
-	t.Chdir(t.TempDir())
-
-	caFixture := generateMTLSAuthority(t)
-	vendor, deviceMgr := setupDeviceAgentVendor(t)
+func startCapabilitiesMTLSServer(t *testing.T, caFixture certAuthorityFixture, vendor *DeviceAgentVendor) *httptest.Server {
+	t.Helper()
 	putCapEndpoint := findCapabilitiesPutEndpoint(t, vendor)
 
 	httpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -336,7 +332,17 @@ func TestCapabilitiesHTTPIntegration_Loopback(t *testing.T) {
 	server := httptest.NewUnstartedServer(httpHandler)
 	server.TLS = caFixture.serverTLSConfig
 	server.StartTLS()
-	defer server.Close()
+	t.Cleanup(server.Close)
+	return server
+}
+
+func TestCapabilitiesHTTPIntegration_Loopback(t *testing.T) {
+	// Ensure NewSbiHTTPClient's local "data/cache" directory is created inside a temporary directory
+	t.Chdir(t.TempDir())
+
+	caFixture := generateMTLSAuthority(t)
+	vendor, deviceMgr := setupDeviceAgentVendor(t)
+	server := startCapabilitiesMTLSServer(t, caFixture, vendor)
 
 	testCases := []struct {
 		name           string
@@ -471,6 +477,271 @@ func TestCapabilitiesHTTPIntegration_Loopback(t *testing.T) {
 			assert.Contains(t, *storedCaps.Properties.SupportedDeploymentTypes, tc.deploymentType)
 		})
 	}
+}
+
+func TestCapabilitiesHTTPIntegration_FullRTSpecLoopback(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	caFixture := generateMTLSAuthority(t)
+	vendor, deviceMgr := setupDeviceAgentVendor(t)
+	mgmtVendor := &DeviceMgmtVendor{DeviceManager: deviceMgr}
+	server := startCapabilitiesMTLSServer(t, caFixture, vendor)
+
+	testCases := []struct {
+		name           string
+		serial         int64
+		deviceID       string
+		deploymentType sbiModels.DeviceCapabilitiesManifestPropertiesSupportedDeploymentTypes
+	}{
+		{
+			name:           "Compose device full RT specification loopback",
+			serial:         101,
+			deviceID:       "compose-full-rt-01",
+			deploymentType: sbiModels.DeviceCapabilitiesManifestPropertiesSupportedDeploymentTypesCompose,
+		},
+		{
+			name:           "Helm device full RT specification loopback",
+			serial:         102,
+			deviceID:       "helm-full-rt-01",
+			deploymentType: sbiModels.DeviceCapabilitiesManifestPropertiesSupportedDeploymentTypesHelm,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			clientCert := caFixture.issueClientCert(t, tc.serial, tc.deviceID)
+			customHTTPClient := &http.Client{
+				Transport: &http.Transport{
+					TLSClientConfig: clientCert.clientTLSConfig,
+				},
+			}
+
+			sbiClient, err := wfmCli.NewSbiHTTPClient(
+				server.URL,
+				tc.deviceID,
+				sbiModels.WithHTTPClient(customHTTPClient),
+			)
+			require.NoError(t, err)
+
+			reported := buildContractTestDevice(tc.deviceID, "Margo RT Systems", "RT-Hybrid-9500", "SN-"+tc.deviceID)
+			// All three CPU classes (performance, efficiency, low-power), both types (isolated, shared), and frequencies
+			withContractCPU(
+				reported,
+				sbiModels.DeviceCapabilitiesManifestPropertiesCpusArchitectureAmd64,
+				sbiModels.DeviceCapabilitiesManifestPropertiesCpusClassPerformance,
+				sbiModels.DeviceCapabilitiesManifestPropertiesCpusTypeIsolated,
+				4.0,
+				2600.0,
+				5200.0,
+			)
+			withContractCPU(
+				reported,
+				sbiModels.DeviceCapabilitiesManifestPropertiesCpusArchitectureAmd64,
+				sbiModels.DeviceCapabilitiesManifestPropertiesCpusClassEfficiency,
+				sbiModels.DeviceCapabilitiesManifestPropertiesCpusTypeShared,
+				8.0,
+				1800.0,
+				3900.0,
+			)
+			withContractCPU(
+				reported,
+				sbiModels.DeviceCapabilitiesManifestPropertiesCpusArchitectureArm64,
+				sbiModels.DeviceCapabilitiesManifestPropertiesCpusClassLowPower,
+				sbiModels.DeviceCapabilitiesManifestPropertiesCpusTypeShared,
+				2.0,
+				1100.0,
+				2100.0,
+			)
+			// All four cache levels (L3, L2, L1d, L1i) and both allocationTypes (exclusive, shared)
+			withContractCache(
+				reported,
+				sbiModels.DeviceCapabilitiesManifestPropertiesCacheLevelL3,
+				[]sbiModels.DeviceCapabilitiesManifestPropertiesCacheAllocationTypes{
+					sbiModels.DeviceCapabilitiesManifestPropertiesCacheAllocationTypesExclusive,
+					sbiModels.DeviceCapabilitiesManifestPropertiesCacheAllocationTypesShared,
+				},
+				"16384Ki",
+			)
+			withContractCache(
+				reported,
+				sbiModels.DeviceCapabilitiesManifestPropertiesCacheLevelL2,
+				[]sbiModels.DeviceCapabilitiesManifestPropertiesCacheAllocationTypes{
+					sbiModels.DeviceCapabilitiesManifestPropertiesCacheAllocationTypesExclusive,
+				},
+				"2048Ki",
+			)
+			withContractCache(
+				reported,
+				sbiModels.DeviceCapabilitiesManifestPropertiesCacheLevelL1d,
+				[]sbiModels.DeviceCapabilitiesManifestPropertiesCacheAllocationTypes{
+					sbiModels.DeviceCapabilitiesManifestPropertiesCacheAllocationTypesShared,
+				},
+				"48Ki",
+			)
+			withContractCache(
+				reported,
+				sbiModels.DeviceCapabilitiesManifestPropertiesCacheLevelL1i,
+				[]sbiModels.DeviceCapabilitiesManifestPropertiesCacheAllocationTypes{
+					sbiModels.DeviceCapabilitiesManifestPropertiesCacheAllocationTypesShared,
+				},
+				"32Ki",
+			)
+			// Memory object size and both bandwidthAllocationTypes (percent-throttling, rate-limiting)
+			withContractMemory(
+				reported,
+				"32Gi",
+				[]sbiModels.DeviceCapabilitiesManifestPropertiesMemoryBandwidthAllocationTypes{
+					sbiModels.PercentThrottling,
+					sbiModels.RateLimiting,
+				},
+			)
+			// Workload schedulingTypes across all four enum values
+			withContractWorkload(
+				reported,
+				[]sbiModels.WorkloadSchedulingType{
+					sbiModels.Background,
+					sbiModels.BestEffort,
+					sbiModels.Deadline,
+					sbiModels.RealTime,
+				},
+			)
+			reported.Properties.Storage = p.Ptr("256Gi")
+			reported.Properties.SupportedDeploymentTypes = &[]sbiModels.DeviceCapabilitiesManifestPropertiesSupportedDeploymentTypes{
+				tc.deploymentType,
+			}
+			reported.Properties.SupportedRuntimes = &[]sbiModels.DeviceCapabilitiesManifestPropertiesSupportedRuntimes{
+				sbiModels.DeviceCapabilitiesManifestPropertiesSupportedRuntimesOci,
+			}
+			withContractLabels(reported, map[string]interface{}{
+				"rt.profile": "full-spec",
+				"rt.capable": true,
+			})
+
+			reportedJSON, err := json.Marshal(reported)
+			require.NoError(t, err)
+
+			// 1. Report capabilities over mTLS HTTP loopback
+			require.NoError(t, sbiClient.ReportCapabilities(ctx, tc.deviceID, *reported))
+
+			// 2. Verify DeviceManager.GetDeviceCapabilities returns every RT field intact
+			storedCaps, err := deviceMgr.GetDeviceCapabilities(ctx, tc.deviceID)
+			require.NoError(t, err)
+			assertFullRTCapabilitiesManifest(t, storedCaps, tc.deviceID)
+			require.NotNil(t, storedCaps.Properties.SupportedDeploymentTypes)
+			assert.Equal(t, []sbiModels.DeviceCapabilitiesManifestPropertiesSupportedDeploymentTypes{tc.deploymentType}, *storedCaps.Properties.SupportedDeploymentTypes)
+
+			// 3. Verify persisted DeviceDatabaseRow & DeviceIdentityRow in Symphony's in-memory database
+			storedRow, err := deviceMgr.Database.GetDevice(ctx, tc.deviceID)
+			require.NoError(t, err)
+			require.NotNil(t, storedRow)
+			assert.Equal(t, tc.deviceID, storedRow.TargetId)
+			assert.Equal(t, clientCert.clientSpiffeID, storedRow.TargetSpiffeId)
+			assert.Equal(t, nbiModels.DeviceOnboardStatusONBOARDED, storedRow.OnboardingStatus)
+			assertFullRTCapabilitiesManifest(t, storedRow.Capabilities, tc.deviceID)
+
+			persistedJSON, err := json.Marshal(storedRow.Capabilities)
+			require.NoError(t, err)
+			assert.JSONEq(t, string(reportedJSON), string(persistedJSON), "persisted device capabilities in DB must match reported payload losslessly")
+
+			identityRow, err := deviceMgr.Database.GetDeviceIdentity(ctx, clientCert.clientSpiffeID)
+			require.NoError(t, err)
+			require.NotNil(t, identityRow)
+			assert.Equal(t, clientCert.clientSpiffeID, identityRow.SpiffeId)
+			assert.Contains(t, identityRow.TargetIds, tc.deviceID)
+
+			// 4. Verify NBI GET /devices returns the persisted RT capabilities intact
+			listResp := mgmtVendor.listDevices(v1alpha2.COARequest{
+				Method:  fasthttp.MethodGet,
+				Route:   "/devices",
+				Context: ctx,
+			})
+			require.Equal(t, v1alpha2.OK, listResp.State)
+
+			var nbiList nbiModels.DeviceListResp
+			require.NoError(t, json.Unmarshal(listResp.Body, &nbiList))
+
+			var found *nbiModels.DeviceManifestResp
+			for i := range nbiList.Items {
+				if nbiList.Items[i].Id != nil && *nbiList.Items[i].Id == tc.deviceID {
+					found = &nbiList.Items[i]
+					break
+				}
+			}
+			require.NotNil(t, found, "NBI listDevices must return reported device %s", tc.deviceID)
+			nbiCaps, err := ConvertAtoB[any, sbiModels.DeviceCapabilitiesManifest](found.Spec.Capabilities)
+			require.NoError(t, err)
+			assertFullRTCapabilitiesManifest(t, nbiCaps, tc.deviceID)
+
+			// 5. Re-report updated RT capabilities over mTLS loopback and verify in-place DB update
+			(*reported.Properties.Cpus)[0].Frequency.MaxMHz = p.Ptr(float32(5500.0))
+			(*reported.Properties.Cache)[0].Size = "32768Ki"
+			reported.Properties.Memory.Size = "64Gi"
+			withContractWorkload(reported, []sbiModels.WorkloadSchedulingType{
+				sbiModels.Deadline,
+				sbiModels.RealTime,
+			})
+
+			require.NoError(t, sbiClient.ReportCapabilities(ctx, tc.deviceID, *reported))
+
+			updatedRow, err := deviceMgr.Database.GetDevice(ctx, tc.deviceID)
+			require.NoError(t, err)
+			require.NotNil(t, updatedRow.Capabilities)
+			assert.Equal(t, float32(5500.0), *(*updatedRow.Capabilities.Properties.Cpus)[0].Frequency.MaxMHz)
+			assert.Equal(t, "32768Ki", (*updatedRow.Capabilities.Properties.Cache)[0].Size)
+			assert.Equal(t, "64Gi", updatedRow.Capabilities.Properties.Memory.Size)
+			assert.Equal(t, []sbiModels.WorkloadSchedulingType{
+				sbiModels.Deadline,
+				sbiModels.RealTime,
+			}, *updatedRow.Capabilities.Properties.Workload.SchedulingTypes)
+		})
+	}
+}
+
+func TestCapabilitiesHTTPIntegration_LegacyStringMemoryRejected(t *testing.T) {
+	caFixture := generateMTLSAuthority(t)
+	vendor, deviceMgr := setupDeviceAgentVendor(t)
+	server := startCapabilitiesMTLSServer(t, caFixture, vendor)
+
+	const deviceID = "legacy-mem-http-dev-01"
+	clientCert := caFixture.issueClientCert(t, 201, deviceID)
+	httpClient := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: clientCert.clientTLSConfig,
+		},
+	}
+
+	legacyBody := fmt.Sprintf(`{
+		"properties": {
+			"id": %q,
+			"vendor": "Legacy Vendor",
+			"modelNumber": "RT-Legacy",
+			"serialNumber": "SN-LEGACY-HTTP",
+			"memory": "32Gi"
+		}
+	}`, deviceID)
+
+	req, err := http.NewRequestWithContext(
+		context.Background(),
+		http.MethodPut,
+		server.URL+"/api/v1/capabilities/"+deviceID,
+		strings.NewReader(legacyBody),
+	)
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := httpClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode, "legacy string memory payload must be rejected with HTTP 400; body=%s", string(respBody))
+	assert.Contains(t, resp.Header.Get("Content-Type"), sbiModels.ProblemContentType)
+
+	_, err = deviceMgr.Database.GetDevice(context.Background(), deviceID)
+	require.Error(t, err, "rejected legacy string memory payload must not persist a device record")
 }
 
 func TestDeviceMgmtVendor_ListDevices_AppPackageEligibility(t *testing.T) {

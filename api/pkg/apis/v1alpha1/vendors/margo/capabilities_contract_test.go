@@ -108,6 +108,19 @@ func withContractMemory(
 	return device
 }
 
+func withContractWorkload(
+	device *clModels.DeviceCapabilitiesManifest,
+	schedulingTypes []clModels.WorkloadSchedulingType,
+) *clModels.DeviceCapabilitiesManifest {
+	copied := append([]clModels.WorkloadSchedulingType(nil), schedulingTypes...)
+	device.Properties.Workload = &struct {
+		SchedulingTypes *[]clModels.WorkloadSchedulingType `json:"schedulingTypes,omitempty"`
+	}{
+		SchedulingTypes: &copied,
+	}
+	return device
+}
+
 func withContractLabels(
 	device *clModels.DeviceCapabilitiesManifest,
 	labels map[string]interface{},
@@ -768,4 +781,474 @@ func validateOpenAPIValue(doc, schema map[string]interface{}, val interface{}, p
 	}
 
 	return nil
+}
+
+func TestCapabilitiesContract_CanonicalFixtureRoundTrip(t *testing.T) {
+	canonicalBytes, err := os.ReadFile(filepath.Join("testdata", "canonical-device-capabilities.json"))
+	require.NoError(t, err, "reading testdata/canonical-device-capabilities.json must succeed")
+
+	var manifest clModels.DeviceCapabilitiesManifest
+	dec := json.NewDecoder(bytes.NewReader(canonicalBytes))
+	dec.DisallowUnknownFields()
+	require.NoError(t, dec.Decode(&manifest), "decoding canonical JSON fixture must succeed")
+
+	marshaled, err := json.Marshal(&manifest)
+	require.NoError(t, err, "re-marshaling canonical DeviceCapabilitiesManifest must succeed")
+	assert.JSONEq(t, string(canonicalBytes), string(marshaled), "canonical fixture JSON must round-trip losslessly")
+}
+
+func assertFullRTCapabilitiesManifest(t *testing.T, actual *clModels.DeviceCapabilitiesManifest, expectedID string) {
+	t.Helper()
+	require.NotNil(t, actual)
+	assert.Equal(t, expectedID, actual.Properties.Id)
+
+	// CPUs: all three classes (performance, efficiency, low-power), both types (isolated, shared), and frequencies (baseMHz, maxMHz)
+	require.NotNil(t, actual.Properties.Cpus)
+	require.Len(t, *actual.Properties.Cpus, 3)
+
+	expectedCPUs := []struct {
+		arch    clModels.DeviceCapabilitiesManifestPropertiesCpusArchitecture
+		class   clModels.DeviceCapabilitiesManifestPropertiesCpusClass
+		cpuType clModels.DeviceCapabilitiesManifestPropertiesCpusType
+		cores   float32
+		baseMHz float32
+		maxMHz  float32
+	}{
+		{
+			arch:    clModels.DeviceCapabilitiesManifestPropertiesCpusArchitectureAmd64,
+			class:   clModels.DeviceCapabilitiesManifestPropertiesCpusClassPerformance,
+			cpuType: clModels.DeviceCapabilitiesManifestPropertiesCpusTypeIsolated,
+			cores:   4.0,
+			baseMHz: 2600.0,
+			maxMHz:  5200.0,
+		},
+		{
+			arch:    clModels.DeviceCapabilitiesManifestPropertiesCpusArchitectureAmd64,
+			class:   clModels.DeviceCapabilitiesManifestPropertiesCpusClassEfficiency,
+			cpuType: clModels.DeviceCapabilitiesManifestPropertiesCpusTypeShared,
+			cores:   8.0,
+			baseMHz: 1800.0,
+			maxMHz:  3900.0,
+		},
+		{
+			arch:    clModels.DeviceCapabilitiesManifestPropertiesCpusArchitectureArm64,
+			class:   clModels.DeviceCapabilitiesManifestPropertiesCpusClassLowPower,
+			cpuType: clModels.DeviceCapabilitiesManifestPropertiesCpusTypeShared,
+			cores:   2.0,
+			baseMHz: 1100.0,
+			maxMHz:  2100.0,
+		},
+	}
+
+	for i, want := range expectedCPUs {
+		got := (*actual.Properties.Cpus)[i]
+		require.NotNil(t, got.Architecture, "cpu[%d].architecture", i)
+		assert.Equal(t, want.arch, *got.Architecture)
+		assert.True(t, got.Architecture.Valid())
+
+		require.NotNil(t, got.Class, "cpu[%d].class", i)
+		assert.Equal(t, want.class, *got.Class)
+		assert.True(t, got.Class.Valid())
+
+		require.NotNil(t, got.Type, "cpu[%d].type", i)
+		assert.Equal(t, want.cpuType, *got.Type)
+		assert.True(t, got.Type.Valid())
+
+		assert.Equal(t, want.cores, got.Cores)
+
+		require.NotNil(t, got.Frequency, "cpu[%d].frequency", i)
+		require.NotNil(t, got.Frequency.BaseMHz, "cpu[%d].frequency.baseMHz", i)
+		assert.Equal(t, want.baseMHz, *got.Frequency.BaseMHz)
+		require.NotNil(t, got.Frequency.MaxMHz, "cpu[%d].frequency.maxMHz", i)
+		assert.Equal(t, want.maxMHz, *got.Frequency.MaxMHz)
+	}
+
+	// Cache: all four levels (L3, L2, L1d, L1i) and both allocationTypes (exclusive, shared)
+	require.NotNil(t, actual.Properties.Cache)
+	require.Len(t, *actual.Properties.Cache, 4)
+
+	expectedCaches := []struct {
+		level  clModels.DeviceCapabilitiesManifestPropertiesCacheLevel
+		allocs []clModels.DeviceCapabilitiesManifestPropertiesCacheAllocationTypes
+		size   string
+	}{
+		{
+			level: clModels.DeviceCapabilitiesManifestPropertiesCacheLevelL3,
+			allocs: []clModels.DeviceCapabilitiesManifestPropertiesCacheAllocationTypes{
+				clModels.DeviceCapabilitiesManifestPropertiesCacheAllocationTypesExclusive,
+				clModels.DeviceCapabilitiesManifestPropertiesCacheAllocationTypesShared,
+			},
+			size: "16384Ki",
+		},
+		{
+			level: clModels.DeviceCapabilitiesManifestPropertiesCacheLevelL2,
+			allocs: []clModels.DeviceCapabilitiesManifestPropertiesCacheAllocationTypes{
+				clModels.DeviceCapabilitiesManifestPropertiesCacheAllocationTypesExclusive,
+			},
+			size: "2048Ki",
+		},
+		{
+			level: clModels.DeviceCapabilitiesManifestPropertiesCacheLevelL1d,
+			allocs: []clModels.DeviceCapabilitiesManifestPropertiesCacheAllocationTypes{
+				clModels.DeviceCapabilitiesManifestPropertiesCacheAllocationTypesShared,
+			},
+			size: "48Ki",
+		},
+		{
+			level: clModels.DeviceCapabilitiesManifestPropertiesCacheLevelL1i,
+			allocs: []clModels.DeviceCapabilitiesManifestPropertiesCacheAllocationTypes{
+				clModels.DeviceCapabilitiesManifestPropertiesCacheAllocationTypesShared,
+			},
+			size: "32Ki",
+		},
+	}
+
+	for i, want := range expectedCaches {
+		got := (*actual.Properties.Cache)[i]
+		assert.Equal(t, want.level, got.Level)
+		assert.True(t, got.Level.Valid())
+		assert.Equal(t, want.size, got.Size)
+		assert.Equal(t, want.allocs, got.AllocationTypes)
+		for _, alloc := range got.AllocationTypes {
+			assert.True(t, alloc.Valid())
+		}
+	}
+
+	// Memory: object with size and both bandwidthAllocationTypes (percent-throttling, rate-limiting)
+	require.NotNil(t, actual.Properties.Memory)
+	assert.Equal(t, "32Gi", actual.Properties.Memory.Size)
+	require.NotNil(t, actual.Properties.Memory.BandwidthAllocationTypes)
+	assert.Equal(t, []clModels.DeviceCapabilitiesManifestPropertiesMemoryBandwidthAllocationTypes{
+		clModels.PercentThrottling,
+		clModels.RateLimiting,
+	}, *actual.Properties.Memory.BandwidthAllocationTypes)
+	for _, bw := range *actual.Properties.Memory.BandwidthAllocationTypes {
+		assert.True(t, bw.Valid())
+	}
+
+	// Workload: all four schedulingTypes (background, best-effort, deadline, real-time)
+	require.NotNil(t, actual.Properties.Workload)
+	require.NotNil(t, actual.Properties.Workload.SchedulingTypes)
+	assert.Equal(t, []clModels.WorkloadSchedulingType{
+		clModels.Background,
+		clModels.BestEffort,
+		clModels.Deadline,
+		clModels.RealTime,
+	}, *actual.Properties.Workload.SchedulingTypes)
+	assert.Equal(t, []string{"background", "best-effort", "deadline", "real-time"}, []string{
+		string((*actual.Properties.Workload.SchedulingTypes)[0]),
+		string((*actual.Properties.Workload.SchedulingTypes)[1]),
+		string((*actual.Properties.Workload.SchedulingTypes)[2]),
+		string((*actual.Properties.Workload.SchedulingTypes)[3]),
+	})
+}
+
+func TestCapabilitiesContract_FullRTSpecSerialization(t *testing.T) {
+	const fullRTJSON = `{
+		"properties": {
+			"id": "full-rt-spec-dev-01",
+			"vendor": "Margo RT Systems",
+			"modelNumber": "RT-Hybrid-9500",
+			"serialNumber": "SN-FULL-RT-01",
+			"storage": "256Gi",
+			"cpus": [
+				{
+					"architecture": "amd64",
+					"class": "performance",
+					"type": "isolated",
+					"cores": 4,
+					"frequency": {
+						"baseMHz": 2600,
+						"maxMHz": 5200
+					}
+				},
+				{
+					"architecture": "amd64",
+					"class": "efficiency",
+					"type": "shared",
+					"cores": 8,
+					"frequency": {
+						"baseMHz": 1800,
+						"maxMHz": 3900
+					}
+				},
+				{
+					"architecture": "arm64",
+					"class": "low-power",
+					"type": "shared",
+					"cores": 2,
+					"frequency": {
+						"baseMHz": 1100,
+						"maxMHz": 2100
+					}
+				}
+			],
+			"cache": [
+				{
+					"level": "L3",
+					"allocationTypes": ["exclusive", "shared"],
+					"size": "16384Ki"
+				},
+				{
+					"level": "L2",
+					"allocationTypes": ["exclusive"],
+					"size": "2048Ki"
+				},
+				{
+					"level": "L1d",
+					"allocationTypes": ["shared"],
+					"size": "48Ki"
+				},
+				{
+					"level": "L1i",
+					"allocationTypes": ["shared"],
+					"size": "32Ki"
+				}
+			],
+			"memory": {
+				"size": "32Gi",
+				"bandwidthAllocationTypes": ["percent-throttling", "rate-limiting"]
+			},
+			"workload": {
+				"schedulingTypes": ["background", "best-effort", "deadline", "real-time"]
+			},
+			"supportedDeploymentTypes": ["helm", "compose"],
+			"supportedRuntimes": ["oci"]
+		},
+		"labels": {
+			"rt.profile": "full-spec",
+			"rt.capable": true
+		}
+	}`
+
+	t.Run("SBI DeviceCapabilitiesManifest strict JSON round-trip", func(t *testing.T) {
+		var manifest clModels.DeviceCapabilitiesManifest
+		dec := json.NewDecoder(strings.NewReader(fullRTJSON))
+		dec.DisallowUnknownFields()
+		require.NoError(t, dec.Decode(&manifest), "decoding full RT capabilities JSON must succeed without unknown fields")
+
+		assertFullRTCapabilitiesManifest(t, &manifest, "full-rt-spec-dev-01")
+
+		encoded, err := json.Marshal(&manifest)
+		require.NoError(t, err)
+		assert.JSONEq(t, fullRTJSON, string(encoded), "SBI marshal output must match canonical full RT JSON")
+	})
+
+	t.Run("Bidirectional SBI-to-NBI DeviceManifestResp capabilities round-trip", func(t *testing.T) {
+		var sbiManifest clModels.DeviceCapabilitiesManifest
+		require.NoError(t, json.Unmarshal([]byte(fullRTJSON), &sbiManifest))
+
+		nbiResp := nbiModels.DeviceManifestResp{
+			Id: p.Ptr("full-rt-spec-dev-01"),
+			Spec: nbiModels.DeviceSpec{
+				Capabilities: &sbiManifest,
+			},
+			State: nbiModels.DeviceState{
+				Onboard: nbiModels.DeviceOnboardStatusONBOARDED,
+			},
+		}
+
+		nbiJSON, err := json.Marshal(&nbiResp)
+		require.NoError(t, err)
+
+		var decodedNBI nbiModels.DeviceManifestResp
+		require.NoError(t, json.Unmarshal(nbiJSON, &decodedNBI))
+		require.NotNil(t, decodedNBI.Spec.Capabilities)
+
+		// Exercise the production ConvertAtoB bridge used by DeviceMgmtVendor.listDevices
+		roundTrippedSBI, err := ConvertAtoB[any, clModels.DeviceCapabilitiesManifest](decodedNBI.Spec.Capabilities)
+		require.NoError(t, err)
+		assertFullRTCapabilitiesManifest(t, roundTrippedSBI, "full-rt-spec-dev-01")
+
+		reEncodedSBI, err := json.Marshal(roundTrippedSBI)
+		require.NoError(t, err)
+		assert.JSONEq(t, fullRTJSON, string(reEncodedSBI), "SBI -> NBI -> SBI capabilities JSON round-trip must be lossless")
+	})
+
+	t.Run("Bidirectional NBI-to-SBI DeviceConstraints and Workload enum round-trip", func(t *testing.T) {
+		nbiConstraints := nbiModels.DeviceConstraints{
+			CapacityRequirements: &nbiModels.CapacityRequirements{
+				Cpu: &[]nbiModels.DeploymentCpuRequirement{
+					{
+						Name:  p.Ptr("rt-worker"),
+						Cores: 4.0,
+						Class: p.Ptr(nbiModels.Performance),
+						Type:  p.Ptr(nbiModels.DeploymentCpuRequirementTypeIsolated),
+					},
+					{
+						Name:  p.Ptr("housekeeping"),
+						Cores: 2.0,
+						Class: p.Ptr(nbiModels.Efficiency),
+						Type:  p.Ptr(nbiModels.DeploymentCpuRequirementTypeShared),
+					},
+					{
+						Name:  p.Ptr("telemetry"),
+						Cores: 1.0,
+						Class: p.Ptr(nbiModels.LowPower),
+						Type:  p.Ptr(nbiModels.DeploymentCpuRequirementTypeShared),
+					},
+				},
+				Cache: &[]nbiModels.DeploymentCacheRequirement{
+					{Level: nbiModels.L3, Allocation: nbiModels.DeploymentCacheRequirementAllocationExclusive, Size: "8192Ki"},
+					{Level: nbiModels.L2, Allocation: nbiModels.DeploymentCacheRequirementAllocationExclusive, Size: "1024Ki"},
+					{Level: nbiModels.L1d, Allocation: nbiModels.DeploymentCacheRequirementAllocationShared, Size: "32Ki"},
+					{Level: nbiModels.L1i, Allocation: nbiModels.DeploymentCacheRequirementAllocationShared, Size: "32Ki"},
+				},
+				Memory: &nbiModels.DeploymentMemoryRequirement{
+					Size: "4Gi",
+					BandwidthAllocation: &nbiModels.MemoryBandwidthAllocation{
+						Unit:  nbiModels.Percent,
+						Value: 50,
+					},
+				},
+			},
+		}
+
+		sbiConstraints, err := ConvertAtoB[nbiModels.DeviceConstraints, clModels.DeviceConstraints](nbiConstraints)
+		require.NoError(t, err)
+		require.NotNil(t, sbiConstraints.CapacityRequirements)
+
+		require.NotNil(t, sbiConstraints.CapacityRequirements.Cpu)
+		require.Len(t, *sbiConstraints.CapacityRequirements.Cpu, 3)
+		assert.Equal(t, clModels.DeploymentCpuRequirementClassPerformance, *(*sbiConstraints.CapacityRequirements.Cpu)[0].Class)
+		assert.Equal(t, clModels.DeploymentCpuRequirementTypeIsolated, *(*sbiConstraints.CapacityRequirements.Cpu)[0].Type)
+		assert.Equal(t, clModels.DeploymentCpuRequirementClassEfficiency, *(*sbiConstraints.CapacityRequirements.Cpu)[1].Class)
+		assert.Equal(t, clModels.DeploymentCpuRequirementTypeShared, *(*sbiConstraints.CapacityRequirements.Cpu)[1].Type)
+		assert.Equal(t, clModels.DeploymentCpuRequirementClassLowPower, *(*sbiConstraints.CapacityRequirements.Cpu)[2].Class)
+		assert.Equal(t, clModels.DeploymentCpuRequirementTypeShared, *(*sbiConstraints.CapacityRequirements.Cpu)[2].Type)
+
+		require.NotNil(t, sbiConstraints.CapacityRequirements.Cache)
+		require.Len(t, *sbiConstraints.CapacityRequirements.Cache, 4)
+		assert.Equal(t, clModels.DeploymentCacheRequirementLevelL3, (*sbiConstraints.CapacityRequirements.Cache)[0].Level)
+		assert.Equal(t, clModels.DeploymentCacheRequirementAllocationExclusive, (*sbiConstraints.CapacityRequirements.Cache)[0].Allocation)
+		assert.Equal(t, clModels.DeploymentCacheRequirementLevelL2, (*sbiConstraints.CapacityRequirements.Cache)[1].Level)
+		assert.Equal(t, clModels.DeploymentCacheRequirementLevelL1d, (*sbiConstraints.CapacityRequirements.Cache)[2].Level)
+		assert.Equal(t, clModels.DeploymentCacheRequirementAllocationShared, (*sbiConstraints.CapacityRequirements.Cache)[2].Allocation)
+		assert.Equal(t, clModels.DeploymentCacheRequirementLevelL1i, (*sbiConstraints.CapacityRequirements.Cache)[3].Level)
+
+		require.NotNil(t, sbiConstraints.CapacityRequirements.Memory)
+		assert.Equal(t, "4Gi", sbiConstraints.CapacityRequirements.Memory.Size)
+		require.NotNil(t, sbiConstraints.CapacityRequirements.Memory.BandwidthAllocation)
+		assert.Equal(t, clModels.Percent, sbiConstraints.CapacityRequirements.Memory.BandwidthAllocation.Unit)
+		assert.Equal(t, 50, sbiConstraints.CapacityRequirements.Memory.BandwidthAllocation.Value)
+
+		// Reverse SBI -> NBI round-trip
+		backToNBI, err := ConvertAtoB[clModels.DeviceConstraints, nbiModels.DeviceConstraints](*sbiConstraints)
+		require.NoError(t, err)
+		assert.Equal(t, nbiConstraints, *backToNBI, "NBI -> SBI -> NBI DeviceConstraints round-trip must match exactly")
+
+		// Verify MBps memory bandwidth unit round-trip as well
+		nbiMBps := nbiModels.DeploymentMemoryRequirement{
+			Size: "2Gi",
+			BandwidthAllocation: &nbiModels.MemoryBandwidthAllocation{
+				Unit:  nbiModels.MBps,
+				Value: 2500,
+			},
+		}
+		sbiMBps, err := ConvertAtoB[nbiModels.DeploymentMemoryRequirement, clModels.DeploymentMemoryRequirement](nbiMBps)
+		require.NoError(t, err)
+		require.NotNil(t, sbiMBps.BandwidthAllocation)
+		assert.Equal(t, clModels.MBps, sbiMBps.BandwidthAllocation.Unit)
+		assert.Equal(t, 2500, sbiMBps.BandwidthAllocation.Value)
+
+		// Verify all four WorkloadSchedulingType values bidirectionally between NBI and SBI
+		workloadCases := []struct {
+			name     string
+			nbiVal   nbiModels.Workload
+			wantType clModels.WorkloadSchedulingType
+		}{
+			{
+				name:     "background",
+				nbiVal:   nbiModels.Workload{Scheduling: p.Ptr(nbiModels.Background), Nice: p.Ptr(10)},
+				wantType: clModels.Background,
+			},
+			{
+				name:     "best-effort",
+				nbiVal:   nbiModels.Workload{Scheduling: p.Ptr(nbiModels.BestEffort), Nice: p.Ptr(0)},
+				wantType: clModels.BestEffort,
+			},
+			{
+				name: "deadline",
+				nbiVal: nbiModels.Workload{
+					Scheduling: p.Ptr(nbiModels.Deadline),
+					Deadline: &nbiModels.WorkloadDeadline{
+						Deadline: p.Ptr(10000),
+						Period:   p.Ptr(20000),
+						Runtime:  p.Ptr(4000),
+					},
+				},
+				wantType: clModels.Deadline,
+			},
+			{
+				name:     "real-time",
+				nbiVal:   nbiModels.Workload{Scheduling: p.Ptr(nbiModels.RealTime), Priority: p.Ptr(80)},
+				wantType: clModels.RealTime,
+			},
+		}
+
+		for _, wc := range workloadCases {
+			t.Run(wc.name, func(t *testing.T) {
+				sbiWorkload, err := ConvertAtoB[nbiModels.Workload, clModels.Workload](wc.nbiVal)
+				require.NoError(t, err)
+				require.NotNil(t, sbiWorkload.Scheduling)
+				assert.Equal(t, wc.wantType, *sbiWorkload.Scheduling)
+				assert.Equal(t, wc.name, string(*sbiWorkload.Scheduling))
+
+				roundTrippedNBI, err := ConvertAtoB[clModels.Workload, nbiModels.Workload](*sbiWorkload)
+				require.NoError(t, err)
+				assert.Equal(t, wc.nbiVal, *roundTrippedNBI)
+			})
+		}
+	})
+}
+
+func TestCapabilitiesContract_LegacyStringMemoryRejected(t *testing.T) {
+	legacyPayloads := []struct {
+		name      string
+		memString string
+	}{
+		{name: "32Gi string", memString: "32Gi"},
+		{name: "1024Mi string", memString: "1024Mi"},
+	}
+
+	for _, tc := range legacyPayloads {
+		t.Run("json.Unmarshal rejects "+tc.name, func(t *testing.T) {
+			rawPayload := fmt.Sprintf(`{
+				"properties": {
+					"id": "legacy-mem-dev-01",
+					"vendor": "Legacy Vendor",
+					"modelNumber": "M-100",
+					"serialNumber": "SN-LEGACY-01",
+					"memory": %q
+				}
+			}`, tc.memString)
+
+			var manifest clModels.DeviceCapabilitiesManifest
+			err := json.Unmarshal([]byte(rawPayload), &manifest)
+			require.Error(t, err, "legacy string-formatted memory payload %q must fail unmarshaling", tc.memString)
+
+			var typeErr *json.UnmarshalTypeError
+			require.ErrorAs(t, err, &typeErr, "error must be a JSON type mismatch error")
+			assert.Equal(t, "string", typeErr.Value)
+			assert.Equal(t, "properties.memory", typeErr.Field)
+		})
+
+		t.Run("ConvertAtoB rejects "+tc.name, func(t *testing.T) {
+			rawPayload := fmt.Sprintf(`{
+				"properties": {
+					"id": "legacy-mem-dev-01",
+					"vendor": "Legacy Vendor",
+					"modelNumber": "M-100",
+					"serialNumber": "SN-LEGACY-01",
+					"memory": %q
+				}
+			}`, tc.memString)
+
+			var generic any
+			require.NoError(t, json.Unmarshal([]byte(rawPayload), &generic))
+
+			_, err := ConvertAtoB[any, clModels.DeviceCapabilitiesManifest](generic)
+			require.Error(t, err, "ConvertAtoB must reject legacy string-formatted memory payload %q", tc.memString)
+		})
+	}
 }
