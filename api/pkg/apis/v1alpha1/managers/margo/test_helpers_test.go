@@ -7,10 +7,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/eclipse-symphony/symphony/api/internal/margotest"
 	"github.com/eclipse-symphony/symphony/api/pkg/apis/v1alpha1/managers/margo/resourcematcher"
 	coa_ctx "github.com/eclipse-symphony/symphony/coa/pkg/apis/v1alpha2/contexts"
 	"github.com/eclipse-symphony/symphony/coa/pkg/apis/v1alpha2/providers/states"
@@ -22,17 +22,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func workspaceRootPath(t *testing.T) string {
-	t.Helper()
-	_, currentFile, _, ok := runtime.Caller(0)
-	require.True(t, ok, "runtime.Caller must succeed")
-	// managers/margo -> v1alpha1 -> apis -> pkg -> api -> symphony -> workspace root
-	return filepath.Clean(filepath.Join(filepath.Dir(currentFile), "../../../../../../../"))
-}
-
 func loadTestdataBytes(t *testing.T, fileName string) []byte {
 	t.Helper()
-	data, err := os.ReadFile(filepath.Join("testdata", fileName))
+	data, err := os.ReadFile(margotest.ManagersTestdataPath(t, fileName))
 	require.NoError(t, err, "must read testdata/%s", fileName)
 	return data
 }
@@ -77,7 +69,7 @@ func parseTestAppPackageFromYAML(t *testing.T, yamlContent string) ApplicationPa
 
 func setupTestAppPackage(t *testing.T) ApplicationPackage {
 	t.Helper()
-	return parseTestAppPackageFromFile(t, filepath.Join("testdata", "rt-benchmark-experiment-margo.yaml"))
+	return parseTestAppPackageFromFile(t, margotest.ManagersTestdataPath(t, "rt-benchmark-experiment-margo.yaml"))
 }
 
 func parseDeviceCapabilitiesFromFile(t *testing.T, fileName string) *sbi.DeviceCapabilitiesManifest {
@@ -537,11 +529,8 @@ func generateDeploymentRequestViaCLI(
 ) (margoNonStdAPI.ApplicationDeploymentManifestRequest, error) {
 	t.Helper()
 
+	scriptPath := margotest.RequireSiblingPath(t, "sandbox", "scripts", "easy-cli", "cli-yaml-gen.sh")
 	augmentedPath := ensureCLIToolsAvailable(t, "bash", "yq")
-
-	wsRoot := workspaceRootPath(t)
-	scriptPath := filepath.Join(wsRoot, "sandbox", "scripts", "easy-cli", "cli-yaml-gen.sh")
-	require.FileExists(t, scriptPath, "cli-yaml-gen.sh must exist in sandbox/scripts/easy-cli")
 
 	absMargoPath, err := filepath.Abs(margoFilePath)
 	require.NoError(t, err)
@@ -600,11 +589,8 @@ func resolveSupportedDeploymentsViaCLIScript(
 ) (string, error) {
 	t.Helper()
 
+	scriptPath := margotest.RequireSiblingPath(t, "sandbox", "scripts", "easy-cli", "cli-instances.sh")
 	augmentedPath := ensureCLIToolsAvailable(t, "bash", "jq")
-
-	wsRoot := workspaceRootPath(t)
-	scriptPath := filepath.Join(wsRoot, "sandbox", "scripts", "easy-cli", "cli-instances.sh")
-	require.FileExists(t, scriptPath, "cli-instances.sh must exist in sandbox/scripts/easy-cli")
 
 	envelope := map[string]interface{}{
 		"Data": []interface{}{deviceList},

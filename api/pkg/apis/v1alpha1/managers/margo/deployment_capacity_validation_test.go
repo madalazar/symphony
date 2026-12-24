@@ -3,10 +3,10 @@ package margo
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/eclipse-symphony/symphony/api/internal/margotest"
 	"github.com/eclipse-symphony/symphony/api/pkg/apis/v1alpha1/managers/margo/resourcematcher"
 	margoNonStdAPI "github.com/margo/sandbox/non-standard/generatedCode/wfm/nbi"
 	"github.com/margo/sandbox/shared-lib/quantity"
@@ -52,9 +52,9 @@ func assertDeploymentReservedCapacity(
 func TestCreateDeployment_BenchmarkTestPackagesValidation(t *testing.T) {
 	ctx := context.Background()
 
-	icorePkg := parseTestAppPackageFromFile(t, filepath.Join("testdata", "rt-benchmark-icore-margo.yaml"))
-	iecachePkg := parseTestAppPackageFromFile(t, filepath.Join("testdata", "rt-benchmark-iecache-margo.yaml"))
-	iscachePkg := parseTestAppPackageFromFile(t, filepath.Join("testdata", "rt-benchmark-iscache-margo.yaml"))
+	icorePkg := parseTestAppPackageFromFile(t, margotest.ManagersTestdataPath(t, "rt-benchmark-icore-margo.yaml"))
+	iecachePkg := parseTestAppPackageFromFile(t, margotest.ManagersTestdataPath(t, "rt-benchmark-iecache-margo.yaml"))
+	iscachePkg := parseTestAppPackageFromFile(t, margotest.ManagersTestdataPath(t, "rt-benchmark-iscache-margo.yaml"))
 
 	t.Run("2.7.A CLI profile-type matching (cli-yaml-gen.sh): helm-only packages match k3s device and are rejected for compose-only device", func(t *testing.T) {
 		k3sDev := parseDeviceCapabilitiesFromFile(t, "k3s-device-capabilities.json")
@@ -68,7 +68,7 @@ func TestCreateDeployment_BenchmarkTestPackagesValidation(t *testing.T) {
 			{iecachePkg, "rt-benchmark-iecache-margo.yaml"},
 			{iscachePkg, "rt-benchmark-iscache-margo.yaml"},
 		} {
-			pkgPath := filepath.Join("testdata", tc.fileName)
+			pkgPath := margotest.ManagersTestdataPath(t, tc.fileName)
 			req, err := generateDeploymentRequestViaCLI(t, *tc.pkg.Description.Id, *tc.pkg.Description.Id, k3sDev.Properties.Id, "helm", pkgPath)
 			require.NoError(t, err, "package %s (helm profile) must match k3s device (supportedDeploymentTypes: [helm]) via cli-yaml-gen.sh", *tc.pkg.Description.Id)
 			assert.Equal(t, margoNonStdAPI.DeploymentExecutionProfileType("helm"), req.Spec.DeploymentProfile.Type)
@@ -163,8 +163,8 @@ func TestCreateDeployment_BenchmarkTestPackagesValidation(t *testing.T) {
 func TestCreateDeployment_RTBenchmarkExperimentApp_DeployOnceSucceedsSecondFails(t *testing.T) {
 	ctx := context.Background()
 
-	// Load from testdata/rt-benchmark-experiment-margo.yaml (and verify real workspace artefact exists)
-	experimentFixturePath := filepath.Join("testdata", "rt-benchmark-experiment-margo.yaml")
+	// Load from intra-symphony testdata/rt-benchmark-experiment-margo.yaml
+	experimentFixturePath := margotest.ManagersTestdataPath(t, "rt-benchmark-experiment-margo.yaml")
 	experimentAppPkg := parseTestAppPackageFromFile(t, experimentFixturePath)
 
 	lifecycleCases := []struct {
@@ -257,9 +257,11 @@ func TestCreateDeployment_RTBenchmarkExperimentApp_DeployOnceSucceedsSecondFails
 }
 
 func TestCLIYamlGenScriptIntegration_HelmAndCompose(t *testing.T) {
+	margotest.RequireSiblingPath(t, "sandbox", "scripts", "easy-cli", "cli-instances.sh")
+	margotest.RequireSiblingPath(t, "sandbox", "scripts", "easy-cli", "cli-yaml-gen.sh")
+
 	ctx := context.Background()
-	margoFixturePath := filepath.Join("testdata", "rt-benchmark-experiment-margo.yaml")
-	appPkg := parseTestAppPackageFromFile(t, margoFixturePath)
+	margoFixturePath := margotest.ManagersTestdataPath(t, "rt-benchmark-experiment-margo.yaml")
 
 	cliCases := []struct {
 		name              string
@@ -295,6 +297,9 @@ func TestCLIYamlGenScriptIntegration_HelmAndCompose(t *testing.T) {
 
 	for _, tc := range cliCases {
 		t.Run(tc.name, func(t *testing.T) {
+			// Parse a fresh appPkg per subtest so MergeWithAppPackage's in-place
+			// parameter map mutation in one subtest cannot leak into the next.
+			appPkg := parseTestAppPackageFromFile(t, margoFixturePath)
 			deployMgr, _, db := setupTestMargoEnvironment(t, "cli-yaml-gen-test")
 			dev := parseDeviceCapabilitiesFromFile(t, tc.deviceJSONFile)
 			deviceID := dev.Properties.Id

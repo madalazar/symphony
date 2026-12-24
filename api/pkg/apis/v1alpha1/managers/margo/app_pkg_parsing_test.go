@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/eclipse-symphony/symphony/api/internal/margotest"
 	"github.com/eclipse-symphony/symphony/api/pkg/apis/v1alpha1/model"
 	margoNonStdAPI "github.com/margo/sandbox/non-standard/generatedCode/wfm/nbi"
 	"github.com/stretchr/testify/assert"
@@ -112,13 +113,15 @@ func loadRawMargoYAML(t *testing.T, path string) rawMargoYAML {
 
 func discoverTestdataYAMLs(t *testing.T) []string {
 	t.Helper()
-	files, err := filepath.Glob(filepath.Join("testdata", "*.yaml"))
+	files, err := filepath.Glob(margotest.ManagersTestdataPath(t, "*.yaml"))
 	require.NoError(t, err)
 	require.NotEmpty(t, files, "testdata must contain at least one YAML file")
 	return files
 }
 
 func TestTestdataMatchesWorkspaceArtefacts(t *testing.T) {
+	margotest.RequireSiblingPath(t, "sandbox", "poc", "tests", "artefacts")
+
 	pkgPairs := []struct {
 		fixtureName string
 		artefactDir string
@@ -131,12 +134,11 @@ func TestTestdataMatchesWorkspaceArtefacts(t *testing.T) {
 
 	for _, pkgPair := range pkgPairs {
 		t.Run(pkgPair.artefactDir, func(t *testing.T) {
-			fixturePkg := parseTestAppPackageFromFile(t, filepath.Join("testdata", pkgPair.fixtureName))
-			artefactPath := filepath.Join(
-				workspaceRootPath(t),
+			artefactPath := margotest.RequireSiblingPath(
+				t,
 				"sandbox", "poc", "tests", "artefacts", pkgPair.artefactDir, "margo-package", "margo.yaml",
 			)
-			require.FileExists(t, artefactPath, "real %s margo.yaml artefact must exist", pkgPair.artefactDir)
+			fixturePkg := parseTestAppPackageFromFile(t, margotest.ManagersTestdataPath(t, pkgPair.fixtureName))
 			artefactPkg := parseTestAppPackageFromFile(t, artefactPath)
 			assert.Equal(t, fixturePkg.Description, artefactPkg.Description,
 				"testdata/%s must stay in sync with sandbox/poc/tests/artefacts/%s/margo-package/margo.yaml",
@@ -427,7 +429,7 @@ func assertCachesMatch(t *testing.T, actual *[]margoNonStdAPI.DeploymentCacheReq
 }
 
 func TestRTManifest_FullSpecParsingAndTransformation(t *testing.T) {
-	appPkg := parseTestAppPackageFromFile(t, filepath.Join("testdata", "rt-full-spec-margo.yaml"))
+	appPkg := parseTestAppPackageFromFile(t, margotest.ManagersTestdataPath(t, "rt-full-spec-margo.yaml"))
 	appDesc := appPkg.Description
 	require.NotNil(t, appDesc)
 	require.NotNil(t, appDesc.Id)
