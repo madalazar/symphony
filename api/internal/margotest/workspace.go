@@ -2,6 +2,7 @@ package margotest
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -9,8 +10,8 @@ import (
 )
 
 const (
-	// StrictWorkspaceChecksEnv forces missing sibling repositories/paths to fail tests
-	// instead of skipping when set to "1".
+	// StrictWorkspaceChecksEnv forces missing sibling repositories/paths or CLI tools
+	// to fail tests instead of skipping when set to "1".
 	StrictWorkspaceChecksEnv = "MARGO_STRICT_WORKSPACE_CHECKS"
 
 	// WorkspaceRootEnv optionally overrides the multi-repo workspace root used to locate
@@ -19,9 +20,9 @@ const (
 	WorkspaceRootEnv = "MARGO_WORKSPACE_ROOT"
 )
 
-// APIRoot returns the absolute path to the symphony/api directory, resolved via runtime.Caller
+// apiRoot returns the absolute path to the symphony/api directory, resolved via runtime.Caller
 // so it does not depend on the current working directory or repository folder name.
-func APIRoot(t testing.TB) string {
+func apiRoot(t testing.TB) string {
 	t.Helper()
 	_, currentFile, _, ok := runtime.Caller(0)
 	if !ok {
@@ -31,17 +32,17 @@ func APIRoot(t testing.TB) string {
 	return filepath.Clean(filepath.Join(filepath.Dir(currentFile), "..", ".."))
 }
 
-// RepoRoot returns the absolute path to the symphony repository root (parent of api/).
-func RepoRoot(t testing.TB) string {
+// repoRoot returns the absolute path to the symphony repository root (parent of api/).
+func repoRoot(t testing.TB) string {
 	t.Helper()
-	return filepath.Dir(APIRoot(t))
+	return filepath.Dir(apiRoot(t))
 }
 
 // ManagersTestdataPath returns an intra-symphony path under
 // api/pkg/apis/v1alpha1/managers/margo/testdata.
 func ManagersTestdataPath(t testing.TB, relParts ...string) string {
 	t.Helper()
-	parts := append([]string{APIRoot(t), "pkg", "apis", "v1alpha1", "managers", "margo", "testdata"}, relParts...)
+	parts := append([]string{apiRoot(t), "pkg", "apis", "v1alpha1", "managers", "margo", "testdata"}, relParts...)
 	return filepath.Join(parts...)
 }
 
@@ -49,18 +50,18 @@ func ManagersTestdataPath(t testing.TB, relParts ...string) string {
 // api/pkg/apis/v1alpha1/vendors/margo/testdata.
 func VendorsTestdataPath(t testing.TB, relParts ...string) string {
 	t.Helper()
-	parts := append([]string{APIRoot(t), "pkg", "apis", "v1alpha1", "vendors", "margo", "testdata"}, relParts...)
+	parts := append([]string{apiRoot(t), "pkg", "apis", "v1alpha1", "vendors", "margo", "testdata"}, relParts...)
 	return filepath.Join(parts...)
 }
 
-// WorkspaceRoot returns the parent multi-repo workspace directory where optional sibling
+// workspaceRoot returns the parent multi-repo workspace directory where optional sibling
 // repositories (specification, sandbox) live.
-func WorkspaceRoot(t testing.TB) string {
+func workspaceRoot(t testing.TB) string {
 	t.Helper()
 	if override := strings.TrimSpace(os.Getenv(WorkspaceRootEnv)); override != "" {
 		return filepath.Clean(override)
 	}
-	return filepath.Dir(RepoRoot(t))
+	return filepath.Dir(repoRoot(t))
 }
 
 // RequireSiblingPath resolves a path relative to the parent multi-repo workspace directory.
@@ -69,7 +70,7 @@ func WorkspaceRoot(t testing.TB) string {
 //   - otherwise, the test skips cleanly via t.Skipf with an explanatory message
 func RequireSiblingPath(t testing.TB, relParts ...string) string {
 	t.Helper()
-	parts := append([]string{WorkspaceRoot(t)}, relParts...)
+	parts := append([]string{workspaceRoot(t)}, relParts...)
 	path := filepath.Join(parts...)
 	if _, err := os.Stat(path); err != nil {
 		if os.Getenv(StrictWorkspaceChecksEnv) == "1" {
@@ -78,4 +79,20 @@ func RequireSiblingPath(t testing.TB, relParts ...string) string {
 		t.Skipf("skipping cross-repo check: sibling path %s not found (set %s=1 to fail instead of skipping)", path, StrictWorkspaceChecksEnv)
 	}
 	return path
+}
+
+// RequireCommand verifies that cmd is executable on PATH and returns its resolved path.
+// If the command is not found:
+//   - when MARGO_STRICT_WORKSPACE_CHECKS=1, the test fails loudly via t.Fatalf
+//   - otherwise, the test skips cleanly via t.Skipf with an explanatory message
+func RequireCommand(t testing.TB, cmd string) string {
+	t.Helper()
+	resolved, err := exec.LookPath(cmd)
+	if err != nil {
+		if os.Getenv(StrictWorkspaceChecksEnv) == "1" {
+			t.Fatalf("strict workspace check failed: required command %q not found on PATH (%v)", cmd, err)
+		}
+		t.Skipf("skipping check: required command %q not found on PATH (%v) (set %s=1 to fail instead of skipping)", cmd, err, StrictWorkspaceChecksEnv)
+	}
+	return resolved
 }

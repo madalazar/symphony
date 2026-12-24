@@ -328,6 +328,7 @@ func TestDeploymentBundle_FullRTSpecRoundTrip_HelmAndCompose(t *testing.T) {
 			require.Len(t, *profDC.EligibilityRules, 1)
 			require.NotNil(t, (*profDC.EligibilityRules)[0].PropertySelector)
 			require.Len(t, (*profDC.EligibilityRules)[0].PropertySelector.MatchExpressions, 2)
+			require.NotNil(t, (*profDC.EligibilityRules)[0].PropertySelector.MatchExpressions[0].Values)
 			assert.Equal(t, []interface{}{pc.wantDeployTypeRule}, *(*profDC.EligibilityRules)[0].PropertySelector.MatchExpressions[0].Values)
 
 			require.Len(t, extracted.Spec.DeploymentProfile.Components, 4)
@@ -345,6 +346,7 @@ func TestDeploymentBundle_FullRTSpecRoundTrip_HelmAndCompose(t *testing.T) {
 			require.NotNil(t, rtComp.DeviceConstraints)
 			require.NotNil(t, rtComp.DeviceConstraints.CapacityRequirements)
 			require.NotNil(t, rtComp.DeviceConstraints.CapacityRequirements.Cpu)
+			require.Len(t, *rtComp.DeviceConstraints.CapacityRequirements.Cpu, 1)
 			rtCPU := (*rtComp.DeviceConstraints.CapacityRequirements.Cpu)[0]
 			require.NotNil(t, rtCPU.Name)
 			assert.Equal(t, pc.rtCompName, *rtCPU.Name)
@@ -359,6 +361,7 @@ func TestDeploymentBundle_FullRTSpecRoundTrip_HelmAndCompose(t *testing.T) {
 			}, *rtCPU.Architectures)
 
 			require.NotNil(t, rtComp.DeviceConstraints.CapacityRequirements.Cache)
+			require.Len(t, *rtComp.DeviceConstraints.CapacityRequirements.Cache, 1)
 			rtCache := (*rtComp.DeviceConstraints.CapacityRequirements.Cache)[0]
 			assert.Equal(t, sbi.DeploymentCacheRequirementLevelL3, rtCache.Level)
 			assert.Equal(t, sbi.DeploymentCacheRequirementAllocationExclusive, rtCache.Allocation)
@@ -379,10 +382,12 @@ func TestDeploymentBundle_FullRTSpecRoundTrip_HelmAndCompose(t *testing.T) {
 			require.NotNil(t, rtRule.PropertySelector)
 			require.Len(t, rtRule.PropertySelector.MatchExpressions, 2)
 			assert.Equal(t, "/workload/schedulingTypes", rtRule.PropertySelector.MatchExpressions[1].Key)
+			require.NotNil(t, rtRule.PropertySelector.MatchExpressions[1].Values)
 			assert.Equal(t, []interface{}{"real-time"}, *rtRule.PropertySelector.MatchExpressions[1].Values)
 			require.NotNil(t, rtRule.LabelSelector)
 			require.Len(t, rtRule.LabelSelector.MatchExpressions, 1)
 			assert.Equal(t, "rt-tier", rtRule.LabelSelector.MatchExpressions[0].Key)
+			require.NotNil(t, rtRule.LabelSelector.MatchExpressions[0].Values)
 			assert.Equal(t, []interface{}{"critical"}, *rtRule.LabelSelector.MatchExpressions[0].Values)
 
 			// 2. deadline component
@@ -401,17 +406,23 @@ func TestDeploymentBundle_FullRTSpecRoundTrip_HelmAndCompose(t *testing.T) {
 			assert.Equal(t, 8, *dlComp.Workload.Deadline.Runtime)
 
 			require.NotNil(t, dlComp.DeviceConstraints)
+			require.NotNil(t, dlComp.DeviceConstraints.CapacityRequirements)
+			require.NotNil(t, dlComp.DeviceConstraints.CapacityRequirements.Cpu)
+			require.Len(t, *dlComp.DeviceConstraints.CapacityRequirements.Cpu, 1)
 			dlCPU := (*dlComp.DeviceConstraints.CapacityRequirements.Cpu)[0]
 			require.NotNil(t, dlCPU.Architectures)
 			assert.Equal(t, []sbi.DeploymentCpuRequirementArchitectures{
 				sbi.DeploymentCpuRequirementArchitecturesAmd64,
 				sbi.DeploymentCpuRequirementArchitecturesArm64,
 			}, *dlCPU.Architectures)
+			require.NotNil(t, dlComp.DeviceConstraints.CapacityRequirements.Cache)
+			require.Len(t, *dlComp.DeviceConstraints.CapacityRequirements.Cache, 1)
 			dlCache := (*dlComp.DeviceConstraints.CapacityRequirements.Cache)[0]
 			assert.Equal(t, sbi.DeploymentCacheRequirementLevelL3, dlCache.Level)
 			assert.Equal(t, sbi.DeploymentCacheRequirementAllocationShared, dlCache.Allocation)
 			require.NotNil(t, dlCache.Size)
 			assert.Equal(t, "2048Ki", *dlCache.Size)
+			require.NotNil(t, dlComp.DeviceConstraints.CapacityRequirements.Memory)
 			require.NotNil(t, dlComp.DeviceConstraints.CapacityRequirements.Memory.BandwidthAllocation)
 			assert.Equal(t, sbi.MemoryBandwidthAllocation{
 				Unit:  sbi.MBps,
@@ -419,7 +430,11 @@ func TestDeploymentBundle_FullRTSpecRoundTrip_HelmAndCompose(t *testing.T) {
 			}, *dlComp.DeviceConstraints.CapacityRequirements.Memory.BandwidthAllocation)
 			require.NotNil(t, dlComp.DeviceConstraints.EligibilityRules)
 			require.Len(t, *dlComp.DeviceConstraints.EligibilityRules, 1)
-			assert.Equal(t, []interface{}{"deadline"}, *(*dlComp.DeviceConstraints.EligibilityRules)[0].PropertySelector.MatchExpressions[0].Values)
+			dlRule := (*dlComp.DeviceConstraints.EligibilityRules)[0]
+			require.NotNil(t, dlRule.PropertySelector)
+			require.NotEmpty(t, dlRule.PropertySelector.MatchExpressions)
+			require.NotNil(t, dlRule.PropertySelector.MatchExpressions[0].Values)
+			assert.Equal(t, []interface{}{"deadline"}, *dlRule.PropertySelector.MatchExpressions[0].Values)
 
 			// 3. best-effort component + efficiency/shared CPU + percent bandwidth + property & label selectors
 			beComp := requireSBIComponentByName(t, extracted.Spec.DeploymentProfile.Components, pc.beCompName)
@@ -432,12 +447,16 @@ func TestDeploymentBundle_FullRTSpecRoundTrip_HelmAndCompose(t *testing.T) {
 			assert.Nil(t, beComp.Workload.Deadline)
 
 			require.NotNil(t, beComp.DeviceConstraints)
+			require.NotNil(t, beComp.DeviceConstraints.CapacityRequirements)
+			require.NotNil(t, beComp.DeviceConstraints.CapacityRequirements.Cpu)
+			require.Len(t, *beComp.DeviceConstraints.CapacityRequirements.Cpu, 1)
 			beCPU := (*beComp.DeviceConstraints.CapacityRequirements.Cpu)[0]
 			assert.Equal(t, float32(1.5), beCPU.Cores)
 			require.NotNil(t, beCPU.Class)
 			assert.Equal(t, sbi.DeploymentCpuRequirementClassEfficiency, *beCPU.Class)
 			require.NotNil(t, beCPU.Type)
 			assert.Equal(t, sbi.DeploymentCpuRequirementTypeShared, *beCPU.Type)
+			require.NotNil(t, beComp.DeviceConstraints.CapacityRequirements.Memory)
 			require.NotNil(t, beComp.DeviceConstraints.CapacityRequirements.Memory.BandwidthAllocation)
 			assert.Equal(t, sbi.MemoryBandwidthAllocation{
 				Unit:  sbi.Percent,
@@ -448,7 +467,9 @@ func TestDeploymentBundle_FullRTSpecRoundTrip_HelmAndCompose(t *testing.T) {
 			beRule := (*beComp.DeviceConstraints.EligibilityRules)[0]
 			require.NotNil(t, beRule.PropertySelector)
 			require.NotNil(t, beRule.LabelSelector)
+			require.NotEmpty(t, beRule.LabelSelector.MatchExpressions)
 			assert.Equal(t, "zone", beRule.LabelSelector.MatchExpressions[0].Key)
+			require.NotNil(t, beRule.LabelSelector.MatchExpressions[0].Values)
 			assert.Equal(t, []interface{}{"edge-cell-a"}, *beRule.LabelSelector.MatchExpressions[0].Values)
 
 			// 4. background component + low-power/shared CPU + MBps bandwidth + eligibilityRules
@@ -462,12 +483,16 @@ func TestDeploymentBundle_FullRTSpecRoundTrip_HelmAndCompose(t *testing.T) {
 			assert.Nil(t, bgComp.Workload.Deadline)
 
 			require.NotNil(t, bgComp.DeviceConstraints)
+			require.NotNil(t, bgComp.DeviceConstraints.CapacityRequirements)
+			require.NotNil(t, bgComp.DeviceConstraints.CapacityRequirements.Cpu)
+			require.Len(t, *bgComp.DeviceConstraints.CapacityRequirements.Cpu, 1)
 			bgCPU := (*bgComp.DeviceConstraints.CapacityRequirements.Cpu)[0]
 			assert.Equal(t, float32(0.5), bgCPU.Cores)
 			require.NotNil(t, bgCPU.Class)
 			assert.Equal(t, sbi.DeploymentCpuRequirementClassLowPower, *bgCPU.Class)
 			require.NotNil(t, bgCPU.Type)
 			assert.Equal(t, sbi.DeploymentCpuRequirementTypeShared, *bgCPU.Type)
+			require.NotNil(t, bgComp.DeviceConstraints.CapacityRequirements.Memory)
 			require.NotNil(t, bgComp.DeviceConstraints.CapacityRequirements.Memory.BandwidthAllocation)
 			assert.Equal(t, sbi.MemoryBandwidthAllocation{
 				Unit:  sbi.MBps,
@@ -475,7 +500,11 @@ func TestDeploymentBundle_FullRTSpecRoundTrip_HelmAndCompose(t *testing.T) {
 			}, *bgComp.DeviceConstraints.CapacityRequirements.Memory.BandwidthAllocation)
 			require.NotNil(t, bgComp.DeviceConstraints.EligibilityRules)
 			require.Len(t, *bgComp.DeviceConstraints.EligibilityRules, 1)
-			assert.Equal(t, []interface{}{"background"}, *(*bgComp.DeviceConstraints.EligibilityRules)[0].PropertySelector.MatchExpressions[0].Values)
+			bgRule := (*bgComp.DeviceConstraints.EligibilityRules)[0]
+			require.NotNil(t, bgRule.PropertySelector)
+			require.NotEmpty(t, bgRule.PropertySelector.MatchExpressions)
+			require.NotNil(t, bgRule.PropertySelector.MatchExpressions[0].Values)
+			assert.Equal(t, []interface{}{"background"}, *bgRule.PropertySelector.MatchExpressions[0].Values)
 		})
 	}
 }

@@ -104,6 +104,7 @@ func TestDeploymentMerge_HelmAndCompose(t *testing.T) {
 			require.Len(t, *mergedCat.DeviceConstraints.CapacityRequirements.Cpu, 1)
 			catCPU := (*mergedCat.DeviceConstraints.CapacityRequirements.Cpu)[0]
 			assert.Equal(t, float32(1), catCPU.Cores)
+			require.NotNil(t, catCPU.Type)
 			assert.Equal(t, margoNonStdAPI.DeploymentCpuRequirementType("isolated"), *catCPU.Type)
 
 			require.NotNil(t, mergedCat.DeviceConstraints.CapacityRequirements.Cache)
@@ -122,11 +123,16 @@ func TestDeploymentMerge_HelmAndCompose(t *testing.T) {
 			require.NotNil(t, mergedCyclic.Workload)
 			require.NotNil(t, mergedCyclic.Workload.Scheduling)
 			assert.Equal(t, margoNonStdAPI.RealTime, *mergedCyclic.Workload.Scheduling)
+			require.NotNil(t, mergedCyclic.Workload.Priority)
 			assert.Equal(t, 95, *mergedCyclic.Workload.Priority)
+			require.NotNil(t, mergedCyclic.Workload.Nice)
 			assert.Equal(t, 10, *mergedCyclic.Workload.Nice)
 			require.NotNil(t, mergedCyclic.Workload.Deadline)
+			require.NotNil(t, mergedCyclic.Workload.Deadline.Deadline)
 			assert.Equal(t, 10, *mergedCyclic.Workload.Deadline.Deadline)
+			require.NotNil(t, mergedCyclic.Workload.Deadline.Period)
 			assert.Equal(t, tc.wantCyclicPeriod, *mergedCyclic.Workload.Deadline.Period)
+			require.NotNil(t, mergedCyclic.Workload.Deadline.Runtime)
 			assert.Equal(t, 5, *mergedCyclic.Workload.Deadline.Runtime)
 		})
 	}
@@ -198,6 +204,8 @@ func TestDeploymentMerge_HelmAndCompose(t *testing.T) {
 
 		_, err = deployMgr.CreateDeployment(ctx, badReq, freshAppPkg)
 		require.Error(t, err, "unknown parameter override must fail MergeWithAppPackage")
+		assert.Contains(t, err.Error(), "nonExistentParameter")
+		assert.Contains(t, err.Error(), "doesn't exist in the application description")
 	})
 }
 
@@ -208,8 +216,8 @@ func buildFullSpecRTDevice(
 	id string,
 	deploymentType sbi.DeviceCapabilitiesManifestPropertiesSupportedDeploymentTypes,
 ) *sbi.DeviceCapabilitiesManifest {
-	dev := BuildRTTestDevice(id, "Industrial Edge", "RT-FullSpec-Node", "SN-RT-FULL-01")
-	WithRTTestCPU(
+	dev := buildRTTestDevice(id, "Industrial Edge", "RT-FullSpec-Node", "SN-RT-FULL-01")
+	withRTTestCPU(
 		dev,
 		sbi.DeviceCapabilitiesManifestPropertiesCpusArchitectureAmd64,
 		sbi.DeviceCapabilitiesManifestPropertiesCpusClassPerformance,
@@ -218,7 +226,7 @@ func buildFullSpecRTDevice(
 		3200.0,
 		5000.0,
 	)
-	WithRTTestCPU(
+	withRTTestCPU(
 		dev,
 		sbi.DeviceCapabilitiesManifestPropertiesCpusArchitectureAmd64,
 		sbi.DeviceCapabilitiesManifestPropertiesCpusClassEfficiency,
@@ -227,7 +235,7 @@ func buildFullSpecRTDevice(
 		2200.0,
 		3600.0,
 	)
-	WithRTTestCPU(
+	withRTTestCPU(
 		dev,
 		sbi.DeviceCapabilitiesManifestPropertiesCpusArchitectureAmd64,
 		sbi.DeviceCapabilitiesManifestPropertiesCpusClassLowPower,
@@ -236,7 +244,7 @@ func buildFullSpecRTDevice(
 		1200.0,
 		2000.0,
 	)
-	WithRTTestCache(
+	withRTTestCache(
 		dev,
 		sbi.DeviceCapabilitiesManifestPropertiesCacheLevelL3,
 		[]sbi.DeviceCapabilitiesManifestPropertiesCacheAllocationTypes{
@@ -245,7 +253,7 @@ func buildFullSpecRTDevice(
 		},
 		"16384Ki",
 	)
-	WithRTTestMemory(
+	withRTTestMemory(
 		dev,
 		"8192Mi",
 		[]sbi.DeviceCapabilitiesManifestPropertiesMemoryBandwidthAllocationTypes{
@@ -270,7 +278,7 @@ func buildFullSpecRTDevice(
 			sbi.Background,
 		},
 	}
-	WithRTTestLabels(dev, map[string]interface{}{
+	withRTTestLabels(dev, map[string]interface{}{
 		"rt-tier": "critical",
 		"zone":    "edge-cell-a",
 	})
@@ -389,6 +397,8 @@ func TestCreateDeployment_MergeFullRTSpec_HelmAndCompose(t *testing.T) {
 				require.NotNil(t, profDC.EligibilityRules)
 				require.Len(t, *profDC.EligibilityRules, 1)
 				require.NotNil(t, (*profDC.EligibilityRules)[0].PropertySelector)
+				require.NotEmpty(t, (*profDC.EligibilityRules)[0].PropertySelector.MatchExpressions)
+				require.NotNil(t, (*profDC.EligibilityRules)[0].PropertySelector.MatchExpressions[0].Values)
 				assert.Equal(t, []interface{}{pc.wantDeployTypeRule}, *(*profDC.EligibilityRules)[0].PropertySelector.MatchExpressions[0].Values)
 
 				// 1. real-time component: priority, performance/isolated CPU, L3 exclusive cache, percent BW, property & label rules
@@ -404,10 +414,16 @@ func TestCreateDeployment_MergeFullRTSpec_HelmAndCompose(t *testing.T) {
 
 				require.NotNil(t, rtComp.DeviceConstraints)
 				require.NotNil(t, rtComp.DeviceConstraints.CapacityRequirements)
+				require.NotNil(t, rtComp.DeviceConstraints.CapacityRequirements.Cpu)
+				require.Len(t, *rtComp.DeviceConstraints.CapacityRequirements.Cpu, 1)
 				rtCPU := (*rtComp.DeviceConstraints.CapacityRequirements.Cpu)[0]
 				assert.Equal(t, float32(1), rtCPU.Cores)
+				require.NotNil(t, rtCPU.Class)
 				assert.Equal(t, margoNonStdAPI.Performance, *rtCPU.Class)
+				require.NotNil(t, rtCPU.Type)
 				assert.Equal(t, margoNonStdAPI.DeploymentCpuRequirementTypeIsolated, *rtCPU.Type)
+				require.NotNil(t, rtComp.DeviceConstraints.CapacityRequirements.Memory)
+				require.NotNil(t, rtComp.DeviceConstraints.CapacityRequirements.Memory.BandwidthAllocation)
 				assert.Equal(t, margoNonStdAPI.MemoryBandwidthAllocation{
 					Unit:  margoNonStdAPI.Percent,
 					Value: 35,
@@ -416,21 +432,32 @@ func TestCreateDeployment_MergeFullRTSpec_HelmAndCompose(t *testing.T) {
 				require.Len(t, *rtComp.DeviceConstraints.EligibilityRules, 1)
 				require.NotNil(t, (*rtComp.DeviceConstraints.EligibilityRules)[0].PropertySelector)
 				require.NotNil(t, (*rtComp.DeviceConstraints.EligibilityRules)[0].LabelSelector)
+				require.NotEmpty(t, (*rtComp.DeviceConstraints.EligibilityRules)[0].LabelSelector.MatchExpressions)
 				assert.Equal(t, "rt-tier", (*rtComp.DeviceConstraints.EligibilityRules)[0].LabelSelector.MatchExpressions[0].Key)
 
 				// 2. deadline component: deadline/period/runtime, L3 shared cache, MBps BW, eligibilityRules
 				dlComp := requireMergedComponentByName(t, resp.Spec.DeploymentProfile.Components, pc.dlCompName)
 				require.NotNil(t, dlComp.Workload)
+				require.NotNil(t, dlComp.Workload.Scheduling)
 				assert.Equal(t, margoNonStdAPI.Deadline, *dlComp.Workload.Scheduling)
 				require.NotNil(t, dlComp.Workload.Deadline)
+				require.NotNil(t, dlComp.Workload.Deadline.Deadline)
 				assert.Equal(t, 20, *dlComp.Workload.Deadline.Deadline)
+				require.NotNil(t, dlComp.Workload.Deadline.Period)
 				assert.Equal(t, 50, *dlComp.Workload.Deadline.Period)
+				require.NotNil(t, dlComp.Workload.Deadline.Runtime)
 				assert.Equal(t, 8, *dlComp.Workload.Deadline.Runtime)
+				require.NotNil(t, dlComp.DeviceConstraints)
+				require.NotNil(t, dlComp.DeviceConstraints.CapacityRequirements)
+				require.NotNil(t, dlComp.DeviceConstraints.CapacityRequirements.Cache)
+				require.Len(t, *dlComp.DeviceConstraints.CapacityRequirements.Cache, 1)
 				assert.Equal(t, margoNonStdAPI.DeploymentCacheRequirement{
 					Level:      margoNonStdAPI.L3,
 					Allocation: margoNonStdAPI.DeploymentCacheRequirementAllocationShared,
 					Size:       "2048Ki",
 				}, (*dlComp.DeviceConstraints.CapacityRequirements.Cache)[0])
+				require.NotNil(t, dlComp.DeviceConstraints.CapacityRequirements.Memory)
+				require.NotNil(t, dlComp.DeviceConstraints.CapacityRequirements.Memory.BandwidthAllocation)
 				assert.Equal(t, margoNonStdAPI.MemoryBandwidthAllocation{
 					Unit:  margoNonStdAPI.MBps,
 					Value: 2400,
@@ -441,31 +468,51 @@ func TestCreateDeployment_MergeFullRTSpec_HelmAndCompose(t *testing.T) {
 				// 3. best-effort component: nice, efficiency/shared CPU, percent BW, property & label eligibilityRules
 				beComp := requireMergedComponentByName(t, resp.Spec.DeploymentProfile.Components, pc.beCompName)
 				require.NotNil(t, beComp.Workload)
+				require.NotNil(t, beComp.Workload.Scheduling)
 				assert.Equal(t, margoNonStdAPI.BestEffort, *beComp.Workload.Scheduling)
 				require.NotNil(t, beComp.Workload.Nice)
 				assert.Equal(t, 5, *beComp.Workload.Nice)
+				require.NotNil(t, beComp.DeviceConstraints)
+				require.NotNil(t, beComp.DeviceConstraints.CapacityRequirements)
+				require.NotNil(t, beComp.DeviceConstraints.CapacityRequirements.Cpu)
+				require.Len(t, *beComp.DeviceConstraints.CapacityRequirements.Cpu, 1)
 				beCPU := (*beComp.DeviceConstraints.CapacityRequirements.Cpu)[0]
 				assert.Equal(t, float32(1.5), beCPU.Cores)
+				require.NotNil(t, beCPU.Class)
 				assert.Equal(t, margoNonStdAPI.Efficiency, *beCPU.Class)
+				require.NotNil(t, beCPU.Type)
 				assert.Equal(t, margoNonStdAPI.DeploymentCpuRequirementTypeShared, *beCPU.Type)
+				require.NotNil(t, beComp.DeviceConstraints.CapacityRequirements.Memory)
+				require.NotNil(t, beComp.DeviceConstraints.CapacityRequirements.Memory.BandwidthAllocation)
 				assert.Equal(t, margoNonStdAPI.MemoryBandwidthAllocation{
 					Unit:  margoNonStdAPI.Percent,
 					Value: 15,
 				}, *beComp.DeviceConstraints.CapacityRequirements.Memory.BandwidthAllocation)
 				require.NotNil(t, beComp.DeviceConstraints.EligibilityRules)
+				require.Len(t, *beComp.DeviceConstraints.EligibilityRules, 1)
 				require.NotNil(t, (*beComp.DeviceConstraints.EligibilityRules)[0].LabelSelector)
+				require.NotEmpty(t, (*beComp.DeviceConstraints.EligibilityRules)[0].LabelSelector.MatchExpressions)
 				assert.Equal(t, "zone", (*beComp.DeviceConstraints.EligibilityRules)[0].LabelSelector.MatchExpressions[0].Key)
 
 				// 4. background component: nice, low-power/shared CPU, MBps BW, eligibilityRules
 				bgComp := requireMergedComponentByName(t, resp.Spec.DeploymentProfile.Components, pc.bgCompName)
 				require.NotNil(t, bgComp.Workload)
+				require.NotNil(t, bgComp.Workload.Scheduling)
 				assert.Equal(t, margoNonStdAPI.Background, *bgComp.Workload.Scheduling)
 				require.NotNil(t, bgComp.Workload.Nice)
 				assert.Equal(t, 19, *bgComp.Workload.Nice)
+				require.NotNil(t, bgComp.DeviceConstraints)
+				require.NotNil(t, bgComp.DeviceConstraints.CapacityRequirements)
+				require.NotNil(t, bgComp.DeviceConstraints.CapacityRequirements.Cpu)
+				require.Len(t, *bgComp.DeviceConstraints.CapacityRequirements.Cpu, 1)
 				bgCPU := (*bgComp.DeviceConstraints.CapacityRequirements.Cpu)[0]
 				assert.Equal(t, float32(0.5), bgCPU.Cores)
+				require.NotNil(t, bgCPU.Class)
 				assert.Equal(t, margoNonStdAPI.LowPower, *bgCPU.Class)
+				require.NotNil(t, bgCPU.Type)
 				assert.Equal(t, margoNonStdAPI.DeploymentCpuRequirementTypeShared, *bgCPU.Type)
+				require.NotNil(t, bgComp.DeviceConstraints.CapacityRequirements.Memory)
+				require.NotNil(t, bgComp.DeviceConstraints.CapacityRequirements.Memory.BandwidthAllocation)
 				assert.Equal(t, margoNonStdAPI.MemoryBandwidthAllocation{
 					Unit:  margoNonStdAPI.MBps,
 					Value: 500,
@@ -588,14 +635,23 @@ func TestCreateDeployment_MergeFullRTSpec_HelmAndCompose(t *testing.T) {
 				// Verify overridden best-effort component took new workload & MBps bandwidth while keeping package eligibilityRules
 				mergedBE := requireMergedComponentByName(t, resp.Spec.DeploymentProfile.Components, pc.beCompName)
 				require.NotNil(t, mergedBE.Workload)
+				require.NotNil(t, mergedBE.Workload.Scheduling)
 				assert.Equal(t, margoNonStdAPI.BestEffort, *mergedBE.Workload.Scheduling)
+				require.NotNil(t, mergedBE.Workload.Nice)
 				assert.Equal(t, -2, *mergedBE.Workload.Nice)
 				require.NotNil(t, mergedBE.DeviceConstraints)
 				require.NotNil(t, mergedBE.DeviceConstraints.CapacityRequirements)
-				assert.Equal(t, float32(2.0), (*mergedBE.DeviceConstraints.CapacityRequirements.Cpu)[0].Cores)
-				assert.Equal(t, margoNonStdAPI.Efficiency, *(*mergedBE.DeviceConstraints.CapacityRequirements.Cpu)[0].Class)
-				assert.Equal(t, margoNonStdAPI.DeploymentCpuRequirementTypeShared, *(*mergedBE.DeviceConstraints.CapacityRequirements.Cpu)[0].Type)
+				require.NotNil(t, mergedBE.DeviceConstraints.CapacityRequirements.Cpu)
+				require.Len(t, *mergedBE.DeviceConstraints.CapacityRequirements.Cpu, 1)
+				mergedBECPU := (*mergedBE.DeviceConstraints.CapacityRequirements.Cpu)[0]
+				assert.Equal(t, float32(2.0), mergedBECPU.Cores)
+				require.NotNil(t, mergedBECPU.Class)
+				assert.Equal(t, margoNonStdAPI.Efficiency, *mergedBECPU.Class)
+				require.NotNil(t, mergedBECPU.Type)
+				assert.Equal(t, margoNonStdAPI.DeploymentCpuRequirementTypeShared, *mergedBECPU.Type)
+				require.NotNil(t, mergedBE.DeviceConstraints.CapacityRequirements.Memory)
 				assert.Equal(t, "384Mi", mergedBE.DeviceConstraints.CapacityRequirements.Memory.Size)
+				require.NotNil(t, mergedBE.DeviceConstraints.CapacityRequirements.Memory.BandwidthAllocation)
 				assert.Equal(t, margoNonStdAPI.MemoryBandwidthAllocation{
 					Unit:  margoNonStdAPI.MBps,
 					Value: 1200,
@@ -604,15 +660,26 @@ func TestCreateDeployment_MergeFullRTSpec_HelmAndCompose(t *testing.T) {
 					"overriding capacityRequirements must preserve component-level eligibilityRules from app package")
 				require.Len(t, *mergedBE.DeviceConstraints.EligibilityRules, 1)
 				require.NotNil(t, (*mergedBE.DeviceConstraints.EligibilityRules)[0].LabelSelector)
+				require.NotEmpty(t, (*mergedBE.DeviceConstraints.EligibilityRules)[0].LabelSelector.MatchExpressions)
 				assert.Equal(t, "zone", (*mergedBE.DeviceConstraints.EligibilityRules)[0].LabelSelector.MatchExpressions[0].Key)
 
 				// Verify overridden background component took new workload & percent bandwidth while keeping package eligibilityRules
 				mergedBG := requireMergedComponentByName(t, resp.Spec.DeploymentProfile.Components, pc.bgCompName)
 				require.NotNil(t, mergedBG.Workload)
+				require.NotNil(t, mergedBG.Workload.Scheduling)
 				assert.Equal(t, margoNonStdAPI.Background, *mergedBG.Workload.Scheduling)
+				require.NotNil(t, mergedBG.Workload.Nice)
 				assert.Equal(t, 15, *mergedBG.Workload.Nice)
-				assert.Equal(t, float32(1.0), (*mergedBG.DeviceConstraints.CapacityRequirements.Cpu)[0].Cores)
-				assert.Equal(t, margoNonStdAPI.LowPower, *(*mergedBG.DeviceConstraints.CapacityRequirements.Cpu)[0].Class)
+				require.NotNil(t, mergedBG.DeviceConstraints)
+				require.NotNil(t, mergedBG.DeviceConstraints.CapacityRequirements)
+				require.NotNil(t, mergedBG.DeviceConstraints.CapacityRequirements.Cpu)
+				require.Len(t, *mergedBG.DeviceConstraints.CapacityRequirements.Cpu, 1)
+				mergedBGCPU := (*mergedBG.DeviceConstraints.CapacityRequirements.Cpu)[0]
+				assert.Equal(t, float32(1.0), mergedBGCPU.Cores)
+				require.NotNil(t, mergedBGCPU.Class)
+				assert.Equal(t, margoNonStdAPI.LowPower, *mergedBGCPU.Class)
+				require.NotNil(t, mergedBG.DeviceConstraints.CapacityRequirements.Memory)
+				require.NotNil(t, mergedBG.DeviceConstraints.CapacityRequirements.Memory.BandwidthAllocation)
 				assert.Equal(t, margoNonStdAPI.MemoryBandwidthAllocation{
 					Unit:  margoNonStdAPI.Percent,
 					Value: 10,
@@ -622,15 +689,26 @@ func TestCreateDeployment_MergeFullRTSpec_HelmAndCompose(t *testing.T) {
 
 				// Verify untouched skeleton components inherited package real-time and deadline specs
 				mergedRT := requireMergedComponentByName(t, resp.Spec.DeploymentProfile.Components, pc.rtCompName)
+				require.NotNil(t, mergedRT.Workload)
+				require.NotNil(t, mergedRT.Workload.Scheduling)
 				assert.Equal(t, margoNonStdAPI.RealTime, *mergedRT.Workload.Scheduling)
+				require.NotNil(t, mergedRT.Workload.Priority)
 				assert.Equal(t, 90, *mergedRT.Workload.Priority)
 				mergedDL := requireMergedComponentByName(t, resp.Spec.DeploymentProfile.Components, pc.dlCompName)
+				require.NotNil(t, mergedDL.Workload)
+				require.NotNil(t, mergedDL.Workload.Scheduling)
 				assert.Equal(t, margoNonStdAPI.Deadline, *mergedDL.Workload.Scheduling)
+				require.NotNil(t, mergedDL.Workload.Deadline)
+				require.NotNil(t, mergedDL.Workload.Deadline.Period)
 				assert.Equal(t, 50, *mergedDL.Workload.Deadline.Period)
 
 				// Verify parameter override persisted alongside profile-level RT constraints
 				require.NotNil(t, resp.Spec.Parameters)
 				assert.EqualValues(t, 250, (*resp.Spec.Parameters)["controllerCycleUs"].Value)
+				require.NotNil(t, resp.Spec.DeploymentProfile.DeviceConstraints)
+				require.NotNil(t, resp.Spec.DeploymentProfile.DeviceConstraints.CapacityRequirements)
+				require.NotNil(t, resp.Spec.DeploymentProfile.DeviceConstraints.CapacityRequirements.Memory)
+				require.NotNil(t, resp.Spec.DeploymentProfile.DeviceConstraints.CapacityRequirements.Memory.BandwidthAllocation)
 				assert.Equal(t, pc.wantProfileBW, *resp.Spec.DeploymentProfile.DeviceConstraints.CapacityRequirements.Memory.BandwidthAllocation)
 			})
 		})

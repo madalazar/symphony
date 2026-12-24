@@ -369,6 +369,92 @@ func TestCapabilitiesContract_CanonicalJSONFixture(t *testing.T) {
 	assert.Contains(t, *manifest.Labels, "zone")
 }
 
+type openAPIDocument struct {
+	Paths      map[string]map[string]any `json:"paths"`
+	Components openAPIComponents         `json:"components"`
+}
+
+type openAPIComponents struct {
+	Schemas map[string]*openAPISchema `json:"schemas"`
+}
+
+type openAPIType struct {
+	Single string
+	Multi  []string
+}
+
+func (t *openAPIType) UnmarshalJSON(data []byte) error {
+	var single string
+	if err := json.Unmarshal(data, &single); err == nil {
+		t.Single = single
+		return nil
+	}
+	var multi []string
+	if err := json.Unmarshal(data, &multi); err != nil {
+		return err
+	}
+	t.Multi = multi
+	return nil
+}
+
+func (t openAPIType) primary() string {
+	if t.Single != "" {
+		return t.Single
+	}
+	for _, v := range t.Multi {
+		if v != "null" {
+			return v
+		}
+	}
+	return ""
+}
+
+type openAPISchema struct {
+	Ref                  string                       `json:"$ref"`
+	Type                 openAPIType                  `json:"type"`
+	Required             []string                     `json:"required"`
+	Properties           map[string]*openAPISchema    `json:"properties"`
+	Items                *openAPISchema               `json:"items"`
+	Enum                 []any                        `json:"enum"`
+	OneOf                []*openAPISchema             `json:"oneOf"`
+	AdditionalProperties *openAPIAdditionalProperties `json:"additionalProperties"`
+	XGoType              string                       `json:"x-go-type"`
+}
+
+type openAPIAdditionalProperties struct {
+	Allowed *bool
+	Schema  *openAPISchema
+}
+
+func (a *openAPIAdditionalProperties) UnmarshalJSON(data []byte) error {
+	var allowed bool
+	if err := json.Unmarshal(data, &allowed); err == nil {
+		a.Allowed = &allowed
+		return nil
+	}
+	var schema openAPISchema
+	if err := json.Unmarshal(data, &schema); err != nil {
+		return err
+	}
+	a.Schema = &schema
+	return nil
+}
+
+func decodeOpenAPIDocument(t *testing.T, path string, rawYAML []byte) *openAPIDocument {
+	t.Helper()
+	var doc openAPIDocument
+	require.NoError(t, yaml.Unmarshal(rawYAML, &doc), "must decode OpenAPI document %s", path)
+	require.NotEmpty(t, doc.Components.Schemas, "OpenAPI document %s must contain components.schemas", path)
+	return &doc
+}
+
+func requireOpenAPISchema(t *testing.T, docLabel string, schemas map[string]*openAPISchema, schemaName string) *openAPISchema {
+	t.Helper()
+	schema, ok := schemas[schemaName]
+	require.True(t, ok && schema != nil, "%s OpenAPI spec must contain schema %s", docLabel, schemaName)
+	return schema
+}
+
 func TestCapabilitiesContract_OpenAPISpecsAlignment(t *testing.T) {
 	nbiSpecPath := margotest.RequireSiblingPath(t, "sandbox", "non-standard", "spec", "wfm-nbi.yaml")
 	sbiSnapshotPath := margotest.RequireSiblingPath(t, "sandbox", "standard", "snapshot.spec.yaml")
@@ -383,16 +469,17 @@ func TestCapabilitiesContract_OpenAPISpecsAlignment(t *testing.T) {
 	sbiSnapshotBytes, err := os.ReadFile(sbiSnapshotPath)
 	require.NoError(t, err, "must read sandbox/standard/snapshot.spec.yaml")
 
-	var nbiDoc, sbiDoc map[string]interface{}
-	require.NoError(t, yaml.Unmarshal(nbiBytes, &nbiDoc))
-	require.NoError(t, yaml.Unmarshal(sbiSnapshotBytes, &sbiDoc))
-
 	upstreamBytes, err := os.ReadFile(sbiUpstreamSpecPath)
 	require.NoError(t, err, "must read upstream SBI spec %s", sbiUpstreamSpecPath)
-	var upstreamDoc map[string]interface{}
-	require.NoError(t, yaml.Unmarshal(upstreamBytes, &upstreamDoc))
-	assert.Equal(t, upstreamDoc, sbiDoc,
+
+	var rawSBIDoc, rawUpstreamDoc map[string]any
+	require.NoError(t, yaml.Unmarshal(sbiSnapshotBytes, &rawSBIDoc))
+	require.NoError(t, yaml.Unmarshal(upstreamBytes, &rawUpstreamDoc))
+	assert.Equal(t, rawUpstreamDoc, rawSBIDoc,
 		"sandbox/standard/snapshot.spec.yaml parsed OpenAPI structure must match workload-management-api-1.0.0-rc.3.yaml")
+
+	nbiDoc := decodeOpenAPIDocument(t, nbiSpecPath, nbiBytes)
+	sbiDoc := decodeOpenAPIDocument(t, sbiSnapshotPath, sbiSnapshotBytes)
 
 	// Validate RT capability, constraint, and workload schema structure in both SBI and NBI specs
 	assertOpenAPISchemaPropertiesAndEnums(t, sbiDoc, nbiDoc)
@@ -405,26 +492,18 @@ func TestCapabilitiesContract_OpenAPISpecsAlignment(t *testing.T) {
 	validateFixtureAgainstOpenAPISchema(t, sbiDoc, "DeviceCapabilitiesManifest",
 		margotest.ManagersTestdataPath(t, "compose-device-capabilities.json"))
 
-	for _, pkgFile := range []string{
-		"rt-benchmark-experiment-margo.yaml",
-		"rt-benchmark-icore-margo.yaml",
-		"rt-benchmark-iecache-margo.yaml",
-		"rt-benchmark-iscache-margo.yaml",
-	} {
-		validateMargoYAMLRTSubschemas(t, nbiDoc, margotest.ManagersTestdataPath(t, pkgFile))
+	pkgFiles, err := filepath.Glob(margotest.ManagersTestdataPath(t, "*.yaml"))
+	require.NoError(t, err)
+	require.NotEmpty(t, pkgFiles, "managers testdata must contain at least one margo.yaml fixture")
+	for _, pkgPath := range pkgFiles {
+		validateMargoYAMLRTSubschemas(t, nbiDoc, pkgPath)
 	}
 
 	// Verify SBI /api/v1/capabilities/{deviceId} PUT endpoint and RT capability schemas exist in spec
-	sbiPaths, ok := sbiDoc["paths"].(map[string]interface{})
-	require.True(t, ok)
-	capPath, ok := sbiPaths["/api/v1/capabilities/{deviceId}"].(map[string]interface{})
+	capPath, ok := sbiDoc.Paths["/api/v1/capabilities/{deviceId}"]
 	require.True(t, ok, "SBI spec must define /api/v1/capabilities/{deviceId}")
 	assert.Contains(t, capPath, "put", "SBI spec must define PUT on /api/v1/capabilities/{deviceId}")
 
-	sbiComponents, ok := sbiDoc["components"].(map[string]interface{})
-	require.True(t, ok)
-	sbiSchemas, ok := sbiComponents["schemas"].(map[string]interface{})
-	require.True(t, ok)
 	for _, schemaName := range []string{
 		"DeviceCapabilitiesManifest",
 		"DeviceConstraints",
@@ -432,16 +511,13 @@ func TestCapabilitiesContract_OpenAPISpecsAlignment(t *testing.T) {
 		"DeploymentCpuRequirement",
 		"DeploymentCacheRequirement",
 		"DeploymentMemoryRequirement",
+		"MemoryBandwidthAllocation",
 		"Workload",
 	} {
-		assert.Contains(t, sbiSchemas, schemaName, "SBI OpenAPI spec must contain schema %s", schemaName)
+		requireOpenAPISchema(t, "SBI", sbiDoc.Components.Schemas, schemaName)
 	}
 
 	// Verify NBI OpenAPI spec contains matching RT deployment constraint schemas
-	nbiComponents, ok := nbiDoc["components"].(map[string]interface{})
-	require.True(t, ok)
-	nbiSchemas, ok := nbiComponents["schemas"].(map[string]interface{})
-	require.True(t, ok)
 	for _, schemaName := range []string{
 		"ApplicationDeploymentManifestRequest",
 		"DeviceConstraints",
@@ -449,17 +525,18 @@ func TestCapabilitiesContract_OpenAPISpecsAlignment(t *testing.T) {
 		"DeploymentCpuRequirement",
 		"DeploymentCacheRequirement",
 		"DeploymentMemoryRequirement",
+		"MemoryBandwidthAllocation",
 		"Workload",
 	} {
-		assert.Contains(t, nbiSchemas, schemaName, "NBI OpenAPI spec must contain schema %s", schemaName)
+		requireOpenAPISchema(t, "NBI", nbiDoc.Components.Schemas, schemaName)
 	}
 }
 
-func assertOpenAPISchemaPropertiesAndEnums(t *testing.T, sbiDoc, nbiDoc map[string]interface{}) {
+func assertOpenAPISchemaPropertiesAndEnums(t *testing.T, sbiDoc, nbiDoc *openAPIDocument) {
 	t.Helper()
 
-	sbiSchemas := sbiDoc["components"].(map[string]interface{})["schemas"].(map[string]interface{})
-	nbiSchemas := nbiDoc["components"].(map[string]interface{})["schemas"].(map[string]interface{})
+	sbiSchemas := sbiDoc.Components.Schemas
+	nbiSchemas := nbiDoc.Components.Schemas
 
 	// Shared RT schemas that must stay structurally aligned between SBI and NBI
 	sharedSpecs := []struct {
@@ -467,7 +544,8 @@ func assertOpenAPISchemaPropertiesAndEnums(t *testing.T, sbiDoc, nbiDoc map[stri
 		requiredKeys    []string
 		nbiRequiredKeys []string
 		propTypes       map[string]string
-		propEnums       map[string][]interface{}
+		propRefs        map[string]string
+		propEnums       map[string][]any
 	}{
 		{
 			schemaName:   "DeploymentCpuRequirement",
@@ -479,7 +557,7 @@ func assertOpenAPISchemaPropertiesAndEnums(t *testing.T, sbiDoc, nbiDoc map[stri
 				"type":          "string",
 				"name":          "string",
 			},
-			propEnums: map[string][]interface{}{
+			propEnums: map[string][]any{
 				"class": {"performance", "efficiency", "low-power"},
 				"type":  {"isolated", "shared"},
 			},
@@ -493,7 +571,7 @@ func assertOpenAPISchemaPropertiesAndEnums(t *testing.T, sbiDoc, nbiDoc map[stri
 				"allocation": "string",
 				"size":       "string",
 			},
-			propEnums: map[string][]interface{}{
+			propEnums: map[string][]any{
 				"level":      {"L3", "L2", "L1d", "L1i"},
 				"allocation": {"exclusive", "shared"},
 			},
@@ -503,6 +581,20 @@ func assertOpenAPISchemaPropertiesAndEnums(t *testing.T, sbiDoc, nbiDoc map[stri
 			requiredKeys: []string{"size"},
 			propTypes: map[string]string{
 				"size": "string",
+			},
+			propRefs: map[string]string{
+				"bandwidthAllocation": "#/components/schemas/MemoryBandwidthAllocation",
+			},
+		},
+		{
+			schemaName:   "MemoryBandwidthAllocation",
+			requiredKeys: []string{"unit", "value"},
+			propTypes: map[string]string{
+				"unit":  "string",
+				"value": "integer",
+			},
+			propEnums: map[string][]any{
+				"unit": {"percent", "MBps"},
 			},
 		},
 		{
@@ -523,55 +615,49 @@ func assertOpenAPISchemaPropertiesAndEnums(t *testing.T, sbiDoc, nbiDoc map[stri
 	}
 
 	for _, spec := range sharedSpecs {
-		for docLabel, schemas := range map[string]map[string]interface{}{"SBI": sbiSchemas, "NBI": nbiSchemas} {
-			schemaObj, ok := schemas[spec.schemaName].(map[string]interface{})
-			require.True(t, ok, "%s schema %s must be an object", docLabel, spec.schemaName)
+		for docLabel, schemas := range map[string]map[string]*openAPISchema{"SBI": sbiSchemas, "NBI": nbiSchemas} {
+			schemaObj := requireOpenAPISchema(t, docLabel, schemas, spec.schemaName)
 
 			expectedReqKeys := spec.requiredKeys
 			if docLabel == "NBI" && len(spec.nbiRequiredKeys) > 0 {
 				expectedReqKeys = spec.nbiRequiredKeys
 			}
 			if len(expectedReqKeys) > 0 {
-				reqSlice, ok := schemaObj["required"].([]interface{})
-				require.True(t, ok, "%s.%s must declare required fields", docLabel, spec.schemaName)
-				assert.ElementsMatch(t, toInterfaceSlice(expectedReqKeys), reqSlice, "%s.%s required fields mismatch", docLabel, spec.schemaName)
+				require.NotEmpty(t, schemaObj.Required, "%s.%s must declare required fields", docLabel, spec.schemaName)
+				assert.ElementsMatch(t, expectedReqKeys, schemaObj.Required, "%s.%s required fields mismatch", docLabel, spec.schemaName)
 			}
 
-			props, ok := schemaObj["properties"].(map[string]interface{})
-			require.True(t, ok, "%s.%s must have properties", docLabel, spec.schemaName)
+			require.NotEmpty(t, schemaObj.Properties, "%s.%s must have properties", docLabel, spec.schemaName)
 			for propName, wantType := range spec.propTypes {
-				propMap, ok := props[propName].(map[string]interface{})
-				require.True(t, ok, "%s.%s must have property %s", docLabel, spec.schemaName, propName)
-				assert.Equal(t, wantType, propMap["type"], "%s.%s.%s type mismatch", docLabel, spec.schemaName, propName)
+				propSchema, ok := schemaObj.Properties[propName]
+				require.True(t, ok && propSchema != nil, "%s.%s must have property %s", docLabel, spec.schemaName, propName)
+				assert.Equal(t, wantType, propSchema.Type.primary(), "%s.%s.%s type mismatch", docLabel, spec.schemaName, propName)
+			}
+			for propName, wantRef := range spec.propRefs {
+				propSchema, ok := schemaObj.Properties[propName]
+				require.True(t, ok && propSchema != nil, "%s.%s must have property %s", docLabel, spec.schemaName, propName)
+				assert.Equal(t, wantRef, propSchema.Ref, "%s.%s.%s $ref mismatch", docLabel, spec.schemaName, propName)
 			}
 			for propName, wantEnums := range spec.propEnums {
-				propMap := props[propName].(map[string]interface{})
-				assert.ElementsMatch(t, wantEnums, propMap["enum"], "%s.%s.%s enum mismatch", docLabel, spec.schemaName, propName)
+				propSchema, ok := schemaObj.Properties[propName]
+				require.True(t, ok && propSchema != nil, "%s.%s must have property %s", docLabel, spec.schemaName, propName)
+				assert.ElementsMatch(t, wantEnums, propSchema.Enum, "%s.%s.%s enum mismatch", docLabel, spec.schemaName, propName)
 			}
 		}
 	}
 
 	// Verify WorkloadSchedulingType enum in both SBI and NBI
-	for docLabel, schemas := range map[string]map[string]interface{}{"SBI": sbiSchemas, "NBI": nbiSchemas} {
-		schedType, ok := schemas["WorkloadSchedulingType"].(map[string]interface{})
-		require.True(t, ok, "%s must define WorkloadSchedulingType", docLabel)
+	for docLabel, schemas := range map[string]map[string]*openAPISchema{"SBI": sbiSchemas, "NBI": nbiSchemas} {
+		schedType := requireOpenAPISchema(t, docLabel, schemas, "WorkloadSchedulingType")
 		assert.ElementsMatch(t,
-			[]interface{}{"background", "best-effort", "deadline", "real-time"},
-			schedType["enum"],
+			[]any{"background", "best-effort", "deadline", "real-time"},
+			schedType.Enum,
 			"%s WorkloadSchedulingType enum mismatch", docLabel,
 		)
 	}
 }
 
-func toInterfaceSlice(strs []string) []interface{} {
-	out := make([]interface{}, len(strs))
-	for i, s := range strs {
-		out[i] = s
-	}
-	return out
-}
-
-func validateFixtureAgainstOpenAPISchema(t *testing.T, doc map[string]interface{}, schemaName string, fixturePath string) {
+func validateFixtureAgainstOpenAPISchema(t *testing.T, doc *openAPIDocument, schemaName string, fixturePath string) {
 	t.Helper()
 	rawBytes, err := os.ReadFile(fixturePath)
 	require.NoError(t, err, "must read fixture %s", fixturePath)
@@ -584,18 +670,16 @@ func validateFixtureAgainstOpenAPISchema(t *testing.T, doc map[string]interface{
 		jsonBytes = rawBytes
 	}
 
-	var value interface{}
+	var value any
 	require.NoError(t, json.Unmarshal(jsonBytes, &value))
 
-	schemas := doc["components"].(map[string]interface{})["schemas"].(map[string]interface{})
-	rootSchema, ok := schemas[schemaName].(map[string]interface{})
-	require.True(t, ok, "schema %s must exist in OpenAPI document", schemaName)
+	rootSchema := requireOpenAPISchema(t, "OpenAPI", doc.Components.Schemas, schemaName)
 
 	err = validateOpenAPIValue(doc, rootSchema, value, schemaName)
 	require.NoError(t, err, "fixture %s failed OpenAPI schema %s validation", filepath.Base(fixturePath), schemaName)
 }
 
-func validateMargoYAMLRTSubschemas(t *testing.T, nbiDoc map[string]interface{}, fixturePath string) {
+func validateMargoYAMLRTSubschemas(t *testing.T, nbiDoc *openAPIDocument, fixturePath string) {
 	t.Helper()
 	rawBytes, err := os.ReadFile(fixturePath)
 	require.NoError(t, err, "must read margo.yaml fixture %s", fixturePath)
@@ -607,27 +691,26 @@ func validateMargoYAMLRTSubschemas(t *testing.T, nbiDoc map[string]interface{}, 
 	var appDesc nbiModels.AppDescription
 	require.NoError(t, json.Unmarshal(jsonBytes, &appDesc), "unmarshaling %s into nbi.AppDescription must succeed", filepath.Base(fixturePath))
 
-	var root map[string]interface{}
+	var root map[string]any
 	require.NoError(t, json.Unmarshal(jsonBytes, &root))
 
-	schemas := nbiDoc["components"].(map[string]interface{})["schemas"].(map[string]interface{})
-	compSchema := schemas["ApplicationDeploymentProfileComponent"].(map[string]interface{})
-	dcSchema := schemas["DeviceConstraints"].(map[string]interface{})
-	paramMapSchema := schemas["AppDescriptionParametersMap"].(map[string]interface{})
-	configSchema := schemas["AppConfigurationSchema"].(map[string]interface{})
+	compSchema := requireOpenAPISchema(t, "NBI", nbiDoc.Components.Schemas, "ApplicationDeploymentProfileComponent")
+	dcSchema := requireOpenAPISchema(t, "NBI", nbiDoc.Components.Schemas, "DeviceConstraints")
+	paramMapSchema := requireOpenAPISchema(t, "NBI", nbiDoc.Components.Schemas, "AppDescriptionParametersMap")
+	configSchema := requireOpenAPISchema(t, "NBI", nbiDoc.Components.Schemas, "AppConfigurationSchema")
 
-	profiles, ok := root["deploymentProfiles"].([]interface{})
+	profiles, ok := root["deploymentProfiles"].([]any)
 	require.True(t, ok && len(profiles) > 0, "%s must contain deploymentProfiles", filepath.Base(fixturePath))
 
 	for pIdx, pRaw := range profiles {
-		pMap, ok := pRaw.(map[string]interface{})
+		pMap, ok := pRaw.(map[string]any)
 		require.True(t, ok)
 
 		if dc, exists := pMap["deviceConstraints"]; exists {
 			require.NoError(t, validateOpenAPIValue(nbiDoc, dcSchema, dc, fmt.Sprintf("%s.deploymentProfiles[%d].deviceConstraints", filepath.Base(fixturePath), pIdx)))
 		}
 
-		comps, ok := pMap["components"].([]interface{})
+		comps, ok := pMap["components"].([]any)
 		require.True(t, ok && len(comps) > 0)
 		for cIdx, cRaw := range comps {
 			require.NoError(t, validateOpenAPIValue(nbiDoc, compSchema, cRaw, fmt.Sprintf("%s.deploymentProfiles[%d].components[%d]", filepath.Base(fixturePath), pIdx, cIdx)))
@@ -642,59 +725,57 @@ func validateMargoYAMLRTSubschemas(t *testing.T, nbiDoc map[string]interface{}, 
 	}
 }
 
-func resolveOpenAPISchemaRef(doc, schema map[string]interface{}) map[string]interface{} {
-	if ref, ok := schema["$ref"].(string); ok {
-		const prefix = "#/components/schemas/"
-		if strings.HasPrefix(ref, prefix) {
-			name := strings.TrimPrefix(ref, prefix)
-			schemas := doc["components"].(map[string]interface{})["schemas"].(map[string]interface{})
-			if target, exists := schemas[name].(map[string]interface{}); exists {
-				return target
-			}
+func resolveOpenAPISchemaRef(doc *openAPIDocument, schema *openAPISchema) *openAPISchema {
+	if schema == nil || schema.Ref == "" {
+		return schema
+	}
+	const prefix = "#/components/schemas/"
+	if strings.HasPrefix(schema.Ref, prefix) {
+		name := strings.TrimPrefix(schema.Ref, prefix)
+		if target, exists := doc.Components.Schemas[name]; exists && target != nil {
+			return target
 		}
 	}
 	return schema
 }
 
-func validateOpenAPIValue(doc, schema map[string]interface{}, val interface{}, path string) error {
+func validateOpenAPIValue(doc *openAPIDocument, schema *openAPISchema, val any, path string) error {
 	schema = resolveOpenAPISchemaRef(doc, schema)
-	if val == nil {
+	if schema == nil || val == nil {
 		return nil
 	}
 
-	if oneOf, ok := schema["oneOf"].([]interface{}); ok && len(oneOf) > 0 {
-		for _, candidateRaw := range oneOf {
-			if candidate, ok := candidateRaw.(map[string]interface{}); ok {
-				if validateOpenAPIValue(doc, candidate, val, path) == nil {
-					return nil
-				}
+	if len(schema.OneOf) > 0 {
+		for _, candidate := range schema.OneOf {
+			if candidate != nil && validateOpenAPIValue(doc, candidate, val, path) == nil {
+				return nil
 			}
 		}
 		return fmt.Errorf("%s: value %T did not match any oneOf branch", path, val)
 	}
 
-	if enumVals, ok := schema["enum"].([]interface{}); ok {
+	if len(schema.Enum) > 0 {
 		matched := false
-		for _, ev := range enumVals {
+		for _, ev := range schema.Enum {
 			if fmt.Sprintf("%v", ev) == fmt.Sprintf("%v", val) {
 				matched = true
 				break
 			}
 		}
 		if !matched {
-			return fmt.Errorf("%s: value %v not in enum %v", path, val, enumVals)
+			return fmt.Errorf("%s: value %v not in enum %v", path, val, schema.Enum)
 		}
 	}
 
-	schemaType, _ := schema["type"].(string)
 	// Skip strict object/map check when x-go-type is interface{} (e.g., parameter values)
-	if xGoType, ok := schema["x-go-type"].(string); ok && xGoType == "interface{}" {
+	if schema.XGoType == "interface{}" {
 		return nil
 	}
 
+	schemaType := schema.Type.primary()
 	switch schemaType {
 	case "object", "":
-		objVal, ok := val.(map[string]interface{})
+		objVal, ok := val.(map[string]any)
 		if !ok {
 			if schemaType == "object" {
 				return fmt.Errorf("%s: expected object, got %T", path, val)
@@ -702,28 +783,21 @@ func validateOpenAPIValue(doc, schema map[string]interface{}, val interface{}, p
 			return nil
 		}
 
-		if reqList, ok := schema["required"].([]interface{}); ok {
-			for _, reqFieldRaw := range reqList {
-				reqField, _ := reqFieldRaw.(string)
-				if strings.Contains(reqField, ".") {
-					continue
-				}
-				if _, exists := objVal[reqField]; !exists {
-					return fmt.Errorf("%s: missing required field %q", path, reqField)
-				}
+		for _, reqField := range schema.Required {
+			if strings.Contains(reqField, ".") {
+				continue
+			}
+			if _, exists := objVal[reqField]; !exists {
+				return fmt.Errorf("%s: missing required field %q", path, reqField)
 			}
 		}
 
-		props, hasProps := schema["properties"].(map[string]interface{})
-		addlProps := schema["additionalProperties"]
-
+		hasProps := len(schema.Properties) > 0
 		for k, v := range objVal {
 			if hasProps {
-				if propSchemaRaw, exists := props[k]; exists {
-					if propSchema, ok := propSchemaRaw.(map[string]interface{}); ok {
-						if err := validateOpenAPIValue(doc, propSchema, v, path+"."+k); err != nil {
-							return err
-						}
+				if propSchema, exists := schema.Properties[k]; exists {
+					if err := validateOpenAPIValue(doc, propSchema, v, path+"."+k); err != nil {
+						return err
 					}
 					continue
 				}
@@ -731,14 +805,16 @@ func validateOpenAPIValue(doc, schema map[string]interface{}, val interface{}, p
 			if strings.HasPrefix(k, "x-") && strings.HasSuffix(k, "-extensions") {
 				continue
 			}
-			if addlSchema, ok := addlProps.(map[string]interface{}); ok {
-				if err := validateOpenAPIValue(doc, addlSchema, v, path+"."+k); err != nil {
-					return err
+			if schema.AdditionalProperties != nil {
+				if schema.AdditionalProperties.Schema != nil {
+					if err := validateOpenAPIValue(doc, schema.AdditionalProperties.Schema, v, path+"."+k); err != nil {
+						return err
+					}
+					continue
 				}
-				continue
-			}
-			if addlBool, ok := addlProps.(bool); ok && addlBool {
-				continue
+				if schema.AdditionalProperties.Allowed != nil && *schema.AdditionalProperties.Allowed {
+					continue
+				}
 			}
 			if hasProps {
 				return fmt.Errorf("%s: unexpected property %q not defined in OpenAPI schema", path, k)
@@ -746,13 +822,13 @@ func validateOpenAPIValue(doc, schema map[string]interface{}, val interface{}, p
 		}
 
 	case "array":
-		arrVal, ok := val.([]interface{})
+		arrVal, ok := val.([]any)
 		if !ok {
 			return fmt.Errorf("%s: expected array, got %T", path, val)
 		}
-		if itemsSchema, ok := schema["items"].(map[string]interface{}); ok {
+		if schema.Items != nil {
 			for idx, item := range arrVal {
-				if err := validateOpenAPIValue(doc, itemsSchema, item, fmt.Sprintf("%s[%d]", path, idx)); err != nil {
+				if err := validateOpenAPIValue(doc, schema.Items, item, fmt.Sprintf("%s[%d]", path, idx)); err != nil {
 					return err
 				}
 			}
@@ -1249,6 +1325,11 @@ func TestCapabilitiesContract_LegacyStringMemoryRejected(t *testing.T) {
 
 			_, err := ConvertAtoB[any, clModels.DeviceCapabilitiesManifest](generic)
 			require.Error(t, err, "ConvertAtoB must reject legacy string-formatted memory payload %q", tc.memString)
+
+			var typeErr *json.UnmarshalTypeError
+			require.ErrorAs(t, err, &typeErr, "error must wrap a JSON type mismatch error")
+			assert.Equal(t, "string", typeErr.Value)
+			assert.Equal(t, "properties.memory", typeErr.Field)
 		})
 	}
 }

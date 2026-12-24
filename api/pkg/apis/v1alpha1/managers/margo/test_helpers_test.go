@@ -13,8 +13,6 @@ import (
 	"github.com/eclipse-symphony/symphony/api/internal/margotest"
 	"github.com/eclipse-symphony/symphony/api/pkg/apis/v1alpha1/managers/margo/resourcematcher"
 	coa_ctx "github.com/eclipse-symphony/symphony/coa/pkg/apis/v1alpha2/contexts"
-	"github.com/eclipse-symphony/symphony/coa/pkg/apis/v1alpha2/providers/states"
-	"github.com/eclipse-symphony/symphony/coa/pkg/apis/v1alpha2/providers/states/memorystate"
 	powerfulYaml "github.com/ghodss/yaml"
 	margoNonStdAPI "github.com/margo/sandbox/non-standard/generatedCode/wfm/nbi"
 	p "github.com/margo/sandbox/shared-lib/pointers"
@@ -80,59 +78,13 @@ func parseDeviceCapabilitiesFromFile(t *testing.T, fileName string) *sbi.DeviceC
 	return &caps
 }
 
-// resourceScopedMemoryStateProvider wraps MemoryStateProvider so each (namespace, resource, kind)
-// metadata tuple is stored in its own partition, matching production state providers.
-type resourceScopedMemoryStateProvider struct {
-	*memorystate.MemoryStateProvider
-}
-
-func scopeStateMetadata(meta map[string]interface{}) map[string]interface{} {
-	if meta == nil {
-		return nil
-	}
-	copied := make(map[string]interface{}, len(meta))
-	for k, v := range meta {
-		copied[k] = v
-	}
-	ns, _ := meta["namespace"].(string)
-	res, _ := meta["resource"].(string)
-	kind, _ := meta["kind"].(string)
-	if res != "" || kind != "" {
-		copied["namespace"] = fmt.Sprintf("%s/%s/%s", ns, res, kind)
-	}
-	return copied
-}
-
-func (p *resourceScopedMemoryStateProvider) Upsert(ctx context.Context, req states.UpsertRequest) (string, error) {
-	req.Metadata = scopeStateMetadata(req.Metadata)
-	return p.MemoryStateProvider.Upsert(ctx, req)
-}
-
-func (p *resourceScopedMemoryStateProvider) Delete(ctx context.Context, req states.DeleteRequest) error {
-	req.Metadata = scopeStateMetadata(req.Metadata)
-	return p.MemoryStateProvider.Delete(ctx, req)
-}
-
-func (p *resourceScopedMemoryStateProvider) Get(ctx context.Context, req states.GetRequest) (states.StateEntry, error) {
-	req.Metadata = scopeStateMetadata(req.Metadata)
-	return p.MemoryStateProvider.Get(ctx, req)
-}
-
-func (p *resourceScopedMemoryStateProvider) List(ctx context.Context, req states.ListRequest) ([]states.StateEntry, string, error) {
-	req.Metadata = scopeStateMetadata(req.Metadata)
-	return p.MemoryStateProvider.List(ctx, req)
-}
-
 func setupTestMargoEnvironment(t *testing.T, name PublishGroupName) (*DeploymentManager, *DeploymentBundleManager, *MargoDatabase) {
 	t.Helper()
 
-	baseProvider := &memorystate.MemoryStateProvider{}
-	err := baseProvider.Init(memorystate.MemoryStateProviderConfig{})
-	require.NoError(t, err)
-	stateProvider := &resourceScopedMemoryStateProvider{MemoryStateProvider: baseProvider}
+	stateProvider := margotest.NewResourceScopedMemoryStateProvider(t)
 
 	vContext := &coa_ctx.VendorContext{}
-	err = vContext.Init(nil)
+	err := vContext.Init(nil)
 	require.NoError(t, err)
 
 	mContext := &coa_ctx.ManagerContext{}
@@ -180,8 +132,8 @@ func setupTestDeploymentManager(t *testing.T) *DeploymentManager {
 	return deployMgr
 }
 
-// BuildRTTestDevice constructs a DeviceCapabilitiesManifest with standard RT identity fields.
-func BuildRTTestDevice(id, vendor, modelNumber, serialNumber string) *sbi.DeviceCapabilitiesManifest {
+// buildRTTestDevice constructs a DeviceCapabilitiesManifest with standard RT identity fields.
+func buildRTTestDevice(id, vendor, modelNumber, serialNumber string) *sbi.DeviceCapabilitiesManifest {
 	d := &sbi.DeviceCapabilitiesManifest{}
 	d.Properties.Id = id
 	d.Properties.Vendor = vendor
@@ -190,8 +142,8 @@ func BuildRTTestDevice(id, vendor, modelNumber, serialNumber string) *sbi.Device
 	return d
 }
 
-// WithRTTestCPU appends a CPU capability entry to a DeviceCapabilitiesManifest.
-func WithRTTestCPU(
+// withRTTestCPU appends a CPU capability entry to a DeviceCapabilitiesManifest.
+func withRTTestCPU(
 	device *sbi.DeviceCapabilitiesManifest,
 	arch sbi.DeviceCapabilitiesManifestPropertiesCpusArchitecture,
 	cpuClass sbi.DeviceCapabilitiesManifestPropertiesCpusClass,
@@ -230,8 +182,8 @@ func WithRTTestCPU(
 	return device
 }
 
-// WithRTTestCache appends a cache capability entry to a DeviceCapabilitiesManifest.
-func WithRTTestCache(
+// withRTTestCache appends a cache capability entry to a DeviceCapabilitiesManifest.
+func withRTTestCache(
 	device *sbi.DeviceCapabilitiesManifest,
 	level sbi.DeviceCapabilitiesManifestPropertiesCacheLevel,
 	allocations []sbi.DeviceCapabilitiesManifestPropertiesCacheAllocationTypes,
@@ -254,8 +206,8 @@ func WithRTTestCache(
 	return device
 }
 
-// WithRTTestMemory sets the memory capability on a DeviceCapabilitiesManifest.
-func WithRTTestMemory(
+// withRTTestMemory sets the memory capability on a DeviceCapabilitiesManifest.
+func withRTTestMemory(
 	device *sbi.DeviceCapabilitiesManifest,
 	size string,
 	bandwidthAllocationTypes []sbi.DeviceCapabilitiesManifestPropertiesMemoryBandwidthAllocationTypes,
@@ -275,8 +227,8 @@ func WithRTTestMemory(
 	return device
 }
 
-// WithRTTestLabels attaches supplier-defined labels to a DeviceCapabilitiesManifest.
-func WithRTTestLabels(
+// withRTTestLabels attaches supplier-defined labels to a DeviceCapabilitiesManifest.
+func withRTTestLabels(
 	device *sbi.DeviceCapabilitiesManifest,
 	labels map[string]interface{},
 ) *sbi.DeviceCapabilitiesManifest {
@@ -287,11 +239,11 @@ func WithRTTestLabels(
 	for k, v := range labels {
 		raw, err := json.Marshal(v)
 		if err != nil {
-			panic("WithRTTestLabels: failed to marshal label value: " + err.Error())
+			panic("withRTTestLabels: failed to marshal label value: " + err.Error())
 		}
 		var prop sbi.DeviceCapabilitiesManifest_Labels_AdditionalProperties
 		if err := json.Unmarshal(raw, &prop); err != nil {
-			panic("WithRTTestLabels: failed to unmarshal label value: " + err.Error())
+			panic("withRTTestLabels: failed to unmarshal label value: " + err.Error())
 		}
 		result[k] = prop
 	}
@@ -304,8 +256,8 @@ func buildEligibilityDevice(
 	id string,
 	deploymentType sbi.DeviceCapabilitiesManifestPropertiesSupportedDeploymentTypes,
 ) *sbi.DeviceCapabilitiesManifest {
-	dev := BuildRTTestDevice(id, "Industrial Edge", "RT-Test-Node", "SN-RT-999")
-	WithRTTestCPU(
+	dev := buildRTTestDevice(id, "Industrial Edge", "RT-Test-Node", "SN-RT-999")
+	withRTTestCPU(
 		dev,
 		sbi.DeviceCapabilitiesManifestPropertiesCpusArchitectureAmd64,
 		sbi.DeviceCapabilitiesManifestPropertiesCpusClassPerformance,
@@ -314,7 +266,7 @@ func buildEligibilityDevice(
 		3000.0,
 		5000.0,
 	)
-	WithRTTestCache(
+	withRTTestCache(
 		dev,
 		sbi.DeviceCapabilitiesManifestPropertiesCacheLevelL3,
 		[]sbi.DeviceCapabilitiesManifestPropertiesCacheAllocationTypes{
@@ -323,7 +275,7 @@ func buildEligibilityDevice(
 		},
 		"9216Ki",
 	)
-	WithRTTestMemory(dev, "1024Mi", nil)
+	withRTTestMemory(dev, "1024Mi", nil)
 	dev.Properties.Storage = p.Ptr("64Gi")
 	dev.Properties.SupportedDeploymentTypes = &[]sbi.DeviceCapabilitiesManifestPropertiesSupportedDeploymentTypes{
 		deploymentType,
@@ -513,9 +465,7 @@ func ensureCLIToolsAvailable(t *testing.T, tools ...string) string {
 	augmentedPath := fmt.Sprintf("%s:%s/bin:/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin", os.Getenv("PATH"), homeDir)
 	t.Setenv("PATH", augmentedPath)
 	for _, tool := range tools {
-		if _, err := exec.LookPath(tool); err != nil {
-			t.Skipf("skipping CLI script integration test: required tool %q not found on PATH (%v)", tool, err)
-		}
+		margotest.RequireCommand(t, tool)
 	}
 	return augmentedPath
 }

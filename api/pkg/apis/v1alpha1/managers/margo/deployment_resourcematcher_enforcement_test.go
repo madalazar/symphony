@@ -64,9 +64,9 @@ func buildResourceMatcherTestDevice(
 	l3Size string,
 	l3AllocTypes []sbi.DeviceCapabilitiesManifestPropertiesCacheAllocationTypes,
 ) *sbi.DeviceCapabilitiesManifest {
-	dev := BuildRTTestDevice(deviceID, "Industrial Edge", "RT-Enforcement-Node", "SN-ENF-001")
+	dev := buildRTTestDevice(deviceID, "Industrial Edge", "RT-Enforcement-Node", "SN-ENF-001")
 	if isolatedCores > 0 {
-		WithRTTestCPU(
+		withRTTestCPU(
 			dev,
 			sbi.DeviceCapabilitiesManifestPropertiesCpusArchitectureAmd64,
 			sbi.DeviceCapabilitiesManifestPropertiesCpusClassPerformance,
@@ -77,7 +77,7 @@ func buildResourceMatcherTestDevice(
 		)
 	}
 	if sharedCores > 0 {
-		WithRTTestCPU(
+		withRTTestCPU(
 			dev,
 			sbi.DeviceCapabilitiesManifestPropertiesCpusArchitectureAmd64,
 			sbi.DeviceCapabilitiesManifestPropertiesCpusClassEfficiency,
@@ -88,14 +88,14 @@ func buildResourceMatcherTestDevice(
 		)
 	}
 	if l3Size != "" {
-		WithRTTestCache(
+		withRTTestCache(
 			dev,
 			sbi.DeviceCapabilitiesManifestPropertiesCacheLevelL3,
 			l3AllocTypes,
 			l3Size,
 		)
 	}
-	WithRTTestMemory(dev, "16Gi", nil)
+	withRTTestMemory(dev, "16Gi", nil)
 	dev.Properties.Storage = p.Ptr("64Gi")
 	dev.Properties.SupportedDeploymentTypes = &[]sbi.DeviceCapabilitiesManifestPropertiesSupportedDeploymentTypes{
 		sbi.DeviceCapabilitiesManifestPropertiesSupportedDeploymentTypesHelm,
