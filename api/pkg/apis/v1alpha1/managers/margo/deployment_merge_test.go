@@ -2,9 +2,9 @@ package margo
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 
+	"github.com/eclipse-symphony/symphony/api/internal/margotest"
 	margoNonStdAPI "github.com/margo/sandbox/non-standard/generatedCode/wfm/nbi"
 	p "github.com/margo/sandbox/shared-lib/pointers"
 	"github.com/margo/sandbox/standard/generatedCode/wfm/sbi"
@@ -356,7 +356,7 @@ func TestCreateDeployment_MergeFullRTSpec_HelmAndCompose(t *testing.T) {
 			}))
 
 			t.Run("FallbackMergePreservesAllRTFields", func(t *testing.T) {
-				appPkg := parseTestAppPackageFromFile(t, filepath.Join("testdata", "rt-full-spec-margo.yaml"))
+				appPkg := parseTestAppPackageFromFile(t, margotest.ManagersTestdataPath(t, "rt-full-spec-margo.yaml"))
 				req, err := buildSkeletonDeploymentRequest(
 					"rt-fullspec-fallback-"+string(pc.profileType),
 					"rt-full-spec-suite",
@@ -475,7 +475,7 @@ func TestCreateDeployment_MergeFullRTSpec_HelmAndCompose(t *testing.T) {
 			})
 
 			t.Run("ComponentOverrideMergesWorkloadBandwidthAndPreservesEligibilityRules", func(t *testing.T) {
-				appPkg := parseTestAppPackageFromFile(t, filepath.Join("testdata", "rt-full-spec-margo.yaml"))
+				appPkg := parseTestAppPackageFromFile(t, margotest.ManagersTestdataPath(t, "rt-full-spec-margo.yaml"))
 
 				// Build request overriding best-effort and background components' workload & capacityRequirements
 				// (omitting eligibilityRules so package eligibilityRules are retained), while leaving

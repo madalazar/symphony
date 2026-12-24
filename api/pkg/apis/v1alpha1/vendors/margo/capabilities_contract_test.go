@@ -784,7 +784,7 @@ func validateOpenAPIValue(doc, schema map[string]interface{}, val interface{}, p
 }
 
 func TestCapabilitiesContract_CanonicalFixtureRoundTrip(t *testing.T) {
-	canonicalBytes, err := os.ReadFile(filepath.Join("testdata", "canonical-device-capabilities.json"))
+	canonicalBytes, err := os.ReadFile(margotest.VendorsTestdataPath(t, "canonical-device-capabilities.json"))
 	require.NoError(t, err, "reading testdata/canonical-device-capabilities.json must succeed")
 
 	var manifest clModels.DeviceCapabilitiesManifest

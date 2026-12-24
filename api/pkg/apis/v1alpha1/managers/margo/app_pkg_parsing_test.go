@@ -429,7 +429,7 @@ func assertCachesMatch(t *testing.T, actual *[]margoNonStdAPI.DeploymentCacheReq
 }
 
 func TestRTManifest_FullSpecParsingAndTransformation(t *testing.T) {
-	appPkg := parseTestAppPackageFromFile(t, filepath.Join("testdata", "rt-full-spec-margo.yaml"))
+	appPkg := parseTestAppPackageFromFile(t, margotest.ManagersTestdataPath(t, "rt-full-spec-margo.yaml"))
 	appDesc := appPkg.Description
 	require.NotNil(t, appDesc)
 	require.NotNil(t, appDesc.Id)

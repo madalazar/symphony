@@ -7,9 +7,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"testing"
 
+	"github.com/eclipse-symphony/symphony/api/internal/margotest"
 	powerfulYaml "github.com/ghodss/yaml"
 	margoNonStdAPI "github.com/margo/sandbox/non-standard/generatedCode/wfm/nbi"
 	"github.com/margo/sandbox/shared-lib/archive"
@@ -234,7 +234,7 @@ func TestDeploymentBundle_FullRTSpecRoundTrip_HelmAndCompose(t *testing.T) {
 
 	for _, pc := range profileCases {
 		t.Run(pc.name, func(t *testing.T) {
-			appPkg := parseTestAppPackageFromFile(t, filepath.Join("testdata", "rt-full-spec-margo.yaml"))
+			appPkg := parseTestAppPackageFromFile(t, margotest.ManagersTestdataPath(t, "rt-full-spec-margo.yaml"))
 			deployMgr, bundleMgr, db := setupTestMargoEnvironment(t, PublishGroupName("bundle-fullspec-"+pc.name))
 
 			dev := buildFullSpecRTDevice(pc.deviceID, pc.deviceDeployType)
